@@ -1,207 +1,510 @@
 """
-Secret Elves — an anonymous Telegram chat bot for a small group (10–20 people).
+Secret Elves — anonymous Telegram chat for a fixed group of 7.
 
-Everyone talks to the bot in a private chat. The bot relays each message to all
-other members under a funny pseudonym + emoji avatar, so nobody knows who is who.
+Everyone talks to the bot in a private chat. On joining, each person picks a
+language (Armenian / Russian / English), chooses a secret name (typed, or picked
+from fun ideas), an emoji avatar and a color. Every message they send is passed
+on to the other members under that name, so nobody knows who is who.
 
-Game: "Guess Who" — the admin opens a guessing round, every member guesses the
-real name behind each pseudonym, then the admin runs a dramatic reveal. Whoever
-guessed the most correctly is crowned  👑 Secret Santa of the Year.
+Privacy by design:
+  • Message text, photos, etc. are never written to disk or to the logs.
+  • Who-sent-what is never stored. The small table used to thread replies lives
+    only in memory, holds message numbers (no content, no sender), keeps only
+    the most recent messages, and disappears whenever the bot restarts.
+  • The only thing saved on disk is the member list: Telegram user id, chosen
+    name, emoji, color and language — needed so the bot can deliver messages.
+
+The chat closes to newcomers once MAX_MEMBERS people (default 7) have joined.
+There is no admin: everyone is an equal member.
 
 Run:  BOT_TOKEN=123:abc python bot.py
 """
 
 import asyncio
 import html
+import itertools
 import logging
 import os
 import random
 import sqlite3
-import time
+from collections import OrderedDict
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    KeyboardButton,
     Message,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
     ReplyParameters,
 )
 
 # ───────────────────────────── config ─────────────────────────────
 
 TOKEN = os.environ["BOT_TOKEN"]
-ADMIN_IDS = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
 DB_PATH = os.environ.get("DB_PATH", "elves.db")
 CHAT_TITLE = os.environ.get("CHAT_TITLE", "Secret Elves")
-YEAR = time.strftime("%Y")
+MAX_MEMBERS = int(os.environ.get("MAX_MEMBERS", "7"))
+NAME_MIN, NAME_MAX = 2, 24
+REPLY_MEMORY = 3000          # how many recent messages can be replied to (in memory only)
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+# Logs never contain message content, names or user ids — only start-up info and errors.
+logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("elves")
+log.setLevel(logging.INFO)
 
-# ───────────────────────────── funny names ─────────────────────────────
+EMOJIS = ["🦊", "🐼", "🐧", "🦄", "🐸", "🐙", "🦉", "🐨", "🐯", "🦁",
+          "🐻", "🐰", "🐹", "🦔", "🐢", "🦖", "🐳", "🦩", "🐝", "🦋",
+          "🎅", "🤶", "⛄", "🦌", "🧚", "👽", "🤖", "👻", "🍪", "🧁"]
+COLORS = ["❤️", "🧡", "💛", "💚", "🩵", "💙", "💜", "🩷", "🤎", "🖤", "🤍"]
 
-TITLES = ["Sir", "Lady", "Captain", "Duchess", "Professor", "Count", "Baron", "Auntie",
-          "Uncle", "Grand Wizard", "Agent", "Chef", "Doctor", "Lord", "Madame", "Admiral"]
-ADJECTIVES = ["Wobbly", "Sparkly", "Grumpy", "Sneaky", "Jolly", "Soggy", "Fluffy", "Turbo",
-              "Crispy", "Sleepy", "Spicy", "Frosty", "Tinsel-Toed", "Jingle-Footed", "Cinnamon",
-              "Marshmallow", "Glittery", "Cranky", "Squishy", "Mysterious", "Toasty", "Wiggly"]
-NOUNS = ["Gingerbread", "Pickle", "Walrus", "Snowman", "Reindeer", "Penguin", "Pudding",
-         "Noodle", "Mitten", "Sprout", "Yeti", "Cupcake", "Pinecone", "Llama", "Snowflake",
-         "Nutcracker", "Meatball", "Teapot", "Bauble", "Sock", "Muffin", "Eggnog"]
-AVATARS = ["🐧", "🦄", "🎅", "🤶", "🦌", "⛄", "🦊", "🐸", "🐙", "🦉", "🐹", "🐼", "🦔",
-           "🐢", "🦖", "👽", "🤖", "🧚", "🍪", "🥨", "🦩", "🐳", "🐨", "🦦", "🐲", "🐝",
-           "🦥", "🐿️", "🧁", "🍩", "🦝", "🐻‍❄️"]
+# Fun name ideas people can tap instead of typing (they can always type their own)
+IDEAS = {
+    "en": ["Disco Pickle", "Captain Sprinkles", "Glitter Yeti", "Rainbow Noodle", "Turbo Penguin",
+           "Cosmic Cupcake", "Mango Ninja", "Professor Fluff", "Jelly Dragon", "Neon Walrus",
+           "Lady Marshmallow", "Sir Wobbles", "Bubblegum Bandit", "Lava Llama", "Cotton Candy Cat",
+           "Space Dumpling", "Funky Flamingo", "Velvet Raccoon"],
+    "ru": ["Диско-Огурчик", "Капитан Пончик", "Блестящий Йети", "Радужная Лапша", "Турбо-Пингвин",
+           "Космический Кекс", "Манго-Ниндзя", "Профессор Пушистик", "Мармеладный Дракон",
+           "Неоновый Морж", "Леди Зефирка", "Сэр Пельмешек", "Жвачный Бандит", "Лавовая Лама",
+           "Сахарная Вата", "Фанки Фламинго", "Бархатный Енот", "Шоколадный Ёжик"],
+    "hy": ["Դիսկո Վարունգ", "Կապիտան Բլիթ", "Փայլփլուն Յետի", "Տուրբո Պինգվին",
+           "Տիեզերական Կեքս", "Մանգո Նինձյա", "Պրոֆեսոր Փափլիկ", "Շոկոլադե Վիշապ",
+           "Նեոնային Ծովափիղ", "Տիկին Մարշմելոու", "Պարոն Խինկալի", "Ծիածան Ձագուկ",
+           "Լավային Լամա", "Շաքարե Կատու", "Ֆանկի Ֆլամինգո", "Թավշյա Ջրարջ",
+           "Տիեզերական Դոլմա", "Ժելե Ոզնի"],
+}
+
+# ───────────────────────────── translations ─────────────────────────────
+
+LANGS = {"hy": "🇦🇲 Հայերեն", "ru": "🇷🇺 Русский", "en": "🇬🇧 English"}
+
+T = {
+    "en": {
+        "ask_name": "✍️ <b>Choose your secret name</b>\n\nThis is how everyone in the chat will see you. "
+                    "Type it below ({min}–{max} characters) or tap 💡 for ideas.",
+        "ideas": "💡 Tap a name you like — or just type your own:",
+        "name_len": "The name must be {min}–{max} characters. Try again.",
+        "name_taken": "Someone already has that name 😬 Try another one.",
+        "ask_emoji": "Nice to meet you, <b>{name}</b>! 🎉\n\nNow pick your avatar:",
+        "emoji_taken": "That avatar was just taken — pick another one.",
+        "ask_color": "🎨 <b>Last step</b> — pick your color:",
+        "color_taken": "That color was just taken — pick another one.",
+        "done": "🎄 <b>All set!</b> You are\n\n{plate}\n\n"
+                "Everything you send me goes to the other members under your secret name. "
+                "Swipe a message to the left to reply to it.",
+        "full": "😔 Sorry, all {max} seats are taken — the chat is full.",
+        "joined": "✨ New member: {plate} · {count}/{max}",
+        "complete": "🎉 All {max} seats are filled — the chat is complete!",
+        "menu": "🎄 <b>{title}</b>\n\nYou are {plate}\n👥 Members: {count}/{max}",
+        "members": "👥 <b>Members</b> · {count}/{max}\n\n{list}",
+        "you": "you",
+        "help": "❓ <b>How it works</b>\n\n"
+                "• Everything you send me — text, photos, voice messages, stickers — goes to all "
+                "other members under your secret name.\n"
+                "• None of the members know who you are.\n"
+                "• Swipe a message to the left to reply; everyone sees the reply in the right place.\n"
+                "• Open ☰ Menu to see the members or change your name, avatar, color or language.",
+        "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Welcome to {title}!</b>\n\n"
+                 "{max} friends. {max} secret names. One cozy chat where nobody knows who's who. 🤫\n\n"
+                 "🎭 Pick a fun secret name, an avatar and a color\n"
+                 "💬 Chat, joke, send photos and voice messages — completely anonymously\n"
+                 "🔒 Nobody will know it's you\n\n"
+                 "Time to put on your disguise! 👇",
+        "privacy": "🔒 <b>Your privacy</b>\n\n"
+                   "• The bot runs fully automatically on a private server — there is no human in the "
+                   "middle and no admin.\n"
+                   "• Messages are passed on instantly and are never saved or read by anyone.\n"
+                   "• The bot never records who sent which message, so nobody — not even the person "
+                   "who set it up — can find out who wrote what.\n"
+                   "• The only thing remembered is the member list: secret name, avatar, color and language.\n"
+                   "• Like any Telegram chat, messages travel through Telegram's own servers.",
+        "desc": "🎄 {title}\n\nAn anonymous chat for {max} friends. Pick a secret name, an avatar and a "
+                "color, then chat without anyone knowing who you are.\n\n"
+                "🔒 Fully automatic on a private server: no admin, no human in the middle, "
+                "messages are never saved.\n\nTap the button below to join 👇",
+        "short_desc": "🎄 Anonymous chat for {max} friends · secret names · no admin · nothing saved",
+        "b_privacy": "🔒 Privacy",
+        "rename": "✏️ Type your new name ({min}–{max} characters) or tap 💡 for ideas:",
+        "new_avatar": "🎭 Pick your new avatar:",
+        "new_color": "🎨 Pick your new color:",
+        "lang_pick": "🌐 Choose your language:",
+        "finish_setup": "Please finish setting up first 👆",
+        "alone": "🦗 You're the only one here so far — share the bot link with your friends!",
+        "no_polls": "Polls can't be passed on anonymously, sorry!",
+        "b_menu": "☰ Menu",
+        "b_members": "👥 Members",
+        "b_help": "❓ How it works",
+        "b_name": "✏️ Change name",
+        "b_avatar": "🎭 Change avatar",
+        "b_color": "🎨 Change color",
+        "b_lang": "🌐 Language",
+        "b_ideas": "💡 Name ideas",
+        "b_more": "🔄 More ideas",
+        "b_back": "⬅️ Back",
+        "b_cancel": "✖️ Cancel",
+    },
+    "ru": {
+        "ask_name": "✍️ <b>Придумайте себе тайное имя</b>\n\nПод этим именем вас будут видеть все в чате. "
+                    "Напишите его ниже (от {min} до {max} символов) или нажмите 💡 за идеями.",
+        "ideas": "💡 Нажмите на понравившееся имя — или напишите своё:",
+        "name_len": "Имя должно быть от {min} до {max} символов. Попробуйте ещё раз.",
+        "name_taken": "Это имя уже занято 😬 Попробуйте другое.",
+        "ask_emoji": "Приятно познакомиться, <b>{name}</b>! 🎉\n\nТеперь выберите аватар:",
+        "emoji_taken": "Этот аватар только что заняли — выберите другой.",
+        "ask_color": "🎨 <b>Последний шаг</b> — выберите свой цвет:",
+        "color_taken": "Этот цвет только что заняли — выберите другой.",
+        "done": "🎄 <b>Готово!</b> Теперь вы\n\n{plate}\n\n"
+                "Всё, что вы мне отправите, получат остальные участники под вашим тайным именем. "
+                "Чтобы ответить на сообщение, смахните его влево.",
+        "full": "😔 Извините, все {max} мест заняты — чат заполнен.",
+        "joined": "✨ Новый участник: {plate} · {count}/{max}",
+        "complete": "🎉 Все {max} мест заняты — чат в полном составе!",
+        "menu": "🎄 <b>{title}</b>\n\nВы — {plate}\n👥 Участники: {count}/{max}",
+        "members": "👥 <b>Участники</b> · {count}/{max}\n\n{list}",
+        "you": "вы",
+        "help": "❓ <b>Как это работает</b>\n\n"
+                "• Всё, что вы мне отправляете — текст, фото, голосовые, стикеры — получают все "
+                "остальные участники под вашим тайным именем.\n"
+                "• Никто из участников не знает, кто вы.\n"
+                "• Смахните сообщение влево, чтобы ответить; ответ у всех появится в нужном месте.\n"
+                "• В ☰ Меню можно посмотреть участников или сменить имя, аватар, цвет и язык.",
+        "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Добро пожаловать в {title}!</b>\n\n"
+                 "{max} друзей. {max} тайных имён. Один уютный чат, где никто не знает, кто есть кто. 🤫\n\n"
+                 "🎭 Выберите весёлое тайное имя, аватар и цвет\n"
+                 "💬 Общайтесь, шутите, отправляйте фото и голосовые — полностью анонимно\n"
+                 "🔒 Никто не узнает, что это вы\n\n"
+                 "Пора надевать маскировку! 👇",
+        "privacy": "🔒 <b>Ваша приватность</b>\n\n"
+                   "• Бот работает полностью автоматически на частном сервере — между вами нет "
+                   "людей-посредников и нет администратора.\n"
+                   "• Сообщения пересылаются мгновенно, нигде не сохраняются и никем не читаются.\n"
+                   "• Бот не записывает, кто какое сообщение отправил, поэтому никто — даже тот, "
+                   "кто его запустил, — не сможет узнать, кто что написал.\n"
+                   "• Бот помнит только список участников: тайное имя, аватар, цвет и язык.\n"
+                   "• Как и любой чат в Telegram, сообщения проходят через серверы Telegram.",
+        "desc": "🎄 {title}\n\nАнонимный чат для {max} друзей. Выберите тайное имя, аватар и цвет — "
+                "и общайтесь так, чтобы никто не знал, кто вы.\n\n"
+                "🔒 Работает автоматически на частном сервере: без администратора и посредников, "
+                "сообщения не сохраняются.\n\nНажмите кнопку ниже, чтобы присоединиться 👇",
+        "short_desc": "🎄 Анонимный чат для {max} друзей · тайные имена · без админа · ничего не сохраняется",
+        "b_privacy": "🔒 Приватность",
+        "rename": "✏️ Напишите новое имя (от {min} до {max} символов) или нажмите 💡 за идеями:",
+        "new_avatar": "🎭 Выберите новый аватар:",
+        "new_color": "🎨 Выберите новый цвет:",
+        "lang_pick": "🌐 Выберите язык:",
+        "finish_setup": "Сначала завершите настройку 👆",
+        "alone": "🦗 Пока здесь только вы — поделитесь ссылкой на бота с друзьями!",
+        "no_polls": "Опросы нельзя переслать анонимно, извините!",
+        "b_menu": "☰ Меню",
+        "b_members": "👥 Участники",
+        "b_help": "❓ Как это работает",
+        "b_name": "✏️ Сменить имя",
+        "b_avatar": "🎭 Сменить аватар",
+        "b_color": "🎨 Сменить цвет",
+        "b_lang": "🌐 Язык",
+        "b_ideas": "💡 Идеи имён",
+        "b_more": "🔄 Ещё идеи",
+        "b_back": "⬅️ Назад",
+        "b_cancel": "✖️ Отмена",
+    },
+    "hy": {
+        "ask_name": "✍️ <b>Ընտրեք ձեր գաղտնի անունը</b>\n\nՉաթում բոլորը ձեզ կտեսնեն այս անունով։ "
+                    "Գրեք այն ներքևում ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։",
+        "ideas": "💡 Սեղմեք ձեզ դուր եկած անունը կամ գրեք ձերը․",
+        "name_len": "Անունը պետք է լինի {min}–{max} նիշ։ Փորձեք կրկին։",
+        "name_taken": "Այդ անունն արդեն զբաղված է 😬 Փորձեք մեկ ուրիշը։",
+        "ask_emoji": "Ուրախ եմ ծանոթանալ, <b>{name}</b> 🎉\n\nՀիմա ընտրեք ձեր ավատարը․",
+        "emoji_taken": "Այդ ավատարն արդեն զբաղված է․ ընտրեք մեկ ուրիշը։",
+        "ask_color": "🎨 <b>Վերջին քայլը</b>՝ ընտրեք ձեր գույնը․",
+        "color_taken": "Այդ գույնն արդեն զբաղված է․ ընտրեք մեկ ուրիշը։",
+        "done": "🎄 <b>Պատրաստ է։</b> Դուք հիմա\n\n{plate}\n\n"
+                "Այն ամենը, ինչ ուղարկեք ինձ, մյուս մասնակիցները կստանան ձեր գաղտնի անունով։ "
+                "Հաղորդագրությանը պատասխանելու համար սահեցրեք այն ձախ։",
+        "full": "😔 Ներողություն, բոլոր {max} տեղերը զբաղված են․ չաթը լիքն է։",
+        "joined": "✨ Նոր մասնակից՝ {plate} · {count}/{max}",
+        "complete": "🎉 Բոլոր {max} տեղերը զբաղված են․ չաթը համալրված է։",
+        "menu": "🎄 <b>{title}</b>\n\nԴուք՝ {plate}\n👥 Մասնակիցներ՝ {count}/{max}",
+        "members": "👥 <b>Մասնակիցներ</b> · {count}/{max}\n\n{list}",
+        "you": "դուք",
+        "help": "❓ <b>Ինչպես է աշխատում</b>\n\n"
+                "• Այն ամենը, ինչ ուղարկում եք ինձ՝ տեքստ, լուսանկար, ձայնային հաղորդագրություն, "
+                "սթիքեր, մյուս բոլոր մասնակիցները ստանում են ձեր գաղտնի անունով։\n"
+                "• Մասնակիցներից ոչ ոք չգիտի, թե ով եք դուք։\n"
+                "• Պատասխանելու համար սահեցրեք հաղորդագրությունը ձախ․ բոլորը պատասխանը "
+                "կտեսնեն ճիշտ տեղում։\n"
+                "• ☰ Ընտրացանկում կարող եք տեսնել մասնակիցներին կամ փոխել ձեր անունը, "
+                "ավատարը, գույնը և լեզուն։",
+        "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Բարի գալուստ {title}</b>\n\n"
+                 "{max} ընկեր։ {max} գաղտնի անուն։ Մեկ հարմարավետ չաթ, որտեղ ոչ ոք չգիտի, "
+                 "թե ով ով է։ 🤫\n\n"
+                 "🎭 Ընտրեք զվարճալի գաղտնի անուն, ավատար և գույն\n"
+                 "💬 Զրուցեք, կատակեք, ուղարկեք լուսանկարներ և ձայնային հաղորդագրություններ՝ "
+                 "լիովին անանուն\n"
+                 "🔒 Ոչ ոք չի իմանա, որ դա դուք եք\n\n"
+                 "Ժամանակն է ծպտվելու 👇",
+        "privacy": "🔒 <b>Ձեր գաղտնիությունը</b>\n\n"
+                   "• Բոտն աշխատում է ամբողջովին ավտոմատ՝ մասնավոր սերվերի վրա․ մեջտեղում ոչ մի "
+                   "մարդ չկա, ադմին էլ չկա։\n"
+                   "• Հաղորդագրությունները փոխանցվում են անմիջապես, ոչ մի տեղ չեն պահպանվում, "
+                   "և ոչ ոք դրանք չի կարդում։\n"
+                   "• Բոտը չի գրանցում, թե ով որ հաղորդագրությունն է ուղարկել, ուստի ոչ ոք, "
+                   "նույնիսկ այն գործարկողը, չի կարող իմանալ, թե ով ինչ է գրել։\n"
+                   "• Բոտը հիշում է միայն մասնակիցների ցանկը՝ գաղտնի անուն, ավատար, գույն և լեզու։\n"
+                   "• Ինչպես Telegram-ի ցանկացած չաթում, հաղորդագրություններն անցնում են "
+                   "Telegram-ի սերվերներով։",
+        "desc": "🎄 {title}\n\nԱնանուն չաթ {max} ընկերների համար։ Ընտրեք գաղտնի անուն, ավատար և "
+                "գույն ու զրուցեք՝ առանց որևէ մեկի իմանալու, թե ով եք։\n\n"
+                "🔒 Աշխատում է ավտոմատ՝ մասնավոր սերվերի վրա․ առանց ադմինի, առանց միջնորդի, "
+                "հաղորդագրությունները չեն պահպանվում։\n\nՍեղմեք ներքևի կոճակը՝ միանալու համար 👇",
+        "short_desc": "🎄 Անանուն չաթ {max} ընկերների համար · գաղտնի անուններ · առանց ադմինի · "
+                      "ոչինչ չի պահպանվում",
+        "b_privacy": "🔒 Գաղտնիություն",
+        "rename": "✏️ Գրեք ձեր նոր անունը ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար․",
+        "new_avatar": "🎭 Ընտրեք ձեր նոր ավատարը․",
+        "new_color": "🎨 Ընտրեք ձեր նոր գույնը․",
+        "lang_pick": "🌐 Ընտրեք լեզուն․",
+        "finish_setup": "Նախ ավարտեք կարգավորումը 👆",
+        "alone": "🦗 Առայժմ այստեղ միայն դուք եք․ կիսվեք բոտի հղումով ընկերների հետ։",
+        "no_polls": "Ներողություն, հարցումները հնարավոր չէ անանուն փոխանցել։",
+        "b_menu": "☰ Ընտրացանկ",
+        "b_members": "👥 Մասնակիցներ",
+        "b_help": "❓ Ինչպես է աշխատում",
+        "b_name": "✏️ Փոխել անունը",
+        "b_avatar": "🎭 Փոխել ավատարը",
+        "b_color": "🎨 Փոխել գույնը",
+        "b_lang": "🌐 Լեզու",
+        "b_ideas": "💡 Անվան գաղափարներ",
+        "b_more": "🔄 Այլ գաղափարներ",
+        "b_back": "⬅️ Հետ",
+        "b_cancel": "✖️ Չեղարկել",
+    },
+}
+
+WELCOME = ("❄️ ✨ 🎄 ✨ ❄️\n\n"
+           f"<b>{html.escape(CHAT_TITLE)}</b>\n"
+           "<i>Welcome · Добро пожаловать · Բարի գալուստ</i>\n\n"
+           "🌐 Choose your language\n"
+           "🌐 Выберите язык\n"
+           "🌐 Ընտրեք լեզուն")
+FULL_ALL = "\n".join(T[l]["full"].format(max=MAX_MEMBERS) for l in ("hy", "ru", "en"))
+MENU_LABELS = {T[l]["b_menu"] for l in T}
 
 
-def silly_name() -> str:
-    t, a, n = random.choice(TITLES), random.choice(ADJECTIVES), random.choice(NOUNS)
-    return random.choice([
-        f"{t} {a} {n}",
-        f"{a} {n}",
-        f"{t} {n}",
-        f"{n} the {a}",
-    ])
+def t(lang, key, **kw):
+    text = T.get(lang or "en", T["en"])[key]
+    return text.format(min=NAME_MIN, max=MAX_MEMBERS, **kw) if "{" in text else text
 
 
-# ───────────────────────────── database ─────────────────────────────
+def name_rules(lang, key):
+    return T.get(lang or "en", T["en"])[key].format(min=NAME_MIN, max=NAME_MAX)
+
+
+# ───────────────────────────── database (member list only) ─────────────────────────────
 
 os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript("""
-CREATE TABLE IF NOT EXISTS members (
-    user_id       INTEGER PRIMARY KEY,
-    pseudonym     TEXT UNIQUE NOT NULL,
-    avatar        TEXT NOT NULL,
-    real_name     TEXT NOT NULL,
-    awaiting_real INTEGER NOT NULL DEFAULT 1,
-    crowned       INTEGER NOT NULL DEFAULT 0,
-    active        INTEGER NOT NULL DEFAULT 1,
-    joined_at     INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS users (
+    user_id  INTEGER PRIMARY KEY,
+    lang     TEXT,
+    stage    TEXT NOT NULL DEFAULT 'lang',   -- lang | name | emoji | color | done
+    name     TEXT UNIQUE,
+    emoji    TEXT,
+    color    TEXT,
+    awaiting TEXT,                           -- 'rename' while typing a new name
+    active   INTEGER NOT NULL DEFAULT 1,
+    seat     INTEGER
 );
-CREATE TABLE IF NOT EXISTS posts (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    sender_id  INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS copies (
-    post_id INTEGER NOT NULL,
-    chat_id INTEGER NOT NULL,
-    msg_id  INTEGER NOT NULL,
-    PRIMARY KEY (chat_id, msg_id)
-);
-CREATE INDEX IF NOT EXISTS copies_by_post ON copies(post_id, chat_id);
-CREATE TABLE IF NOT EXISTS guesses (
-    guesser_id INTEGER NOT NULL,
-    target_id  INTEGER NOT NULL,
-    guessed_id INTEGER NOT NULL,
-    PRIMARY KEY (guesser_id, target_id)
-);
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 """)
+
+# upgrade a database made by an older version of this bot
+_cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+if "color" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN color TEXT")
+if "seat" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN seat INTEGER")
+    if "joined_at" in _cols:
+        db.execute("UPDATE users SET seat=(SELECT COUNT(*) FROM users u2 WHERE u2.stage='done' "
+                   "AND u2.joined_at<=users.joined_at) WHERE stage='done'")
+if "joined_at" in _cols:
+    try:
+        db.execute("ALTER TABLE users DROP COLUMN joined_at")
+    except sqlite3.OperationalError:
+        db.execute("UPDATE users SET joined_at=NULL")
+
+# wipe every trace older versions may have stored (message links, real names, settings)
+for old in ("posts", "copies", "members", "guesses", "settings"):
+    db.execute(f"DROP TABLE IF EXISTS {old}")
 db.commit()
+db.execute("VACUUM")          # physically erase the deleted data from the file
 
 
-def q(sql, *args):
-    return db.execute(sql, args).fetchall()
+def q(sql, *a):
+    return db.execute(sql, a).fetchall()
 
 
-def q1(sql, *args):
-    return db.execute(sql, args).fetchone()
+def q1(sql, *a):
+    return db.execute(sql, a).fetchone()
 
 
-def run(sql, *args):
-    cur = db.execute(sql, args)
+def run(sql, *a):
+    cur = db.execute(sql, a)
     db.commit()
     return cur
 
 
-def get_setting(key, default=None):
-    row = q1("SELECT value FROM settings WHERE key=?", key)
-    return row["value"] if row else default
+def user(uid):
+    return q1("SELECT * FROM users WHERE user_id=?", uid)
 
 
-def set_setting(key, value):
-    run("INSERT INTO settings(key, value) VALUES(?, ?) "
-        "ON CONFLICT(key) DO UPDATE SET value=excluded.value", key, str(value))
+def members():
+    """Everyone who finished setup, in seat order."""
+    return q("SELECT * FROM users WHERE stage='done' ORDER BY seat")
 
 
-def member(uid):
-    return q1("SELECT * FROM members WHERE user_id=?", uid)
+def reachable():
+    return [m for m in members() if m["active"]]
 
 
-def active_members():
-    return q("SELECT * FROM members WHERE active=1 ORDER BY joined_at")
+def seats_taken() -> int:
+    return q1("SELECT COUNT(*) c FROM users WHERE stage='done'")["c"]
 
 
-def game_state() -> str:          # off | open | revealed
-    return get_setting("game", "off")
+def name_taken(name, uid) -> bool:
+    return bool(q1("SELECT 1 FROM users WHERE lower(name)=lower(?) AND user_id!=?", name, uid))
 
 
-def is_admin(uid) -> bool:
-    if ADMIN_IDS:
-        return uid in ADMIN_IDS
-    return str(uid) == get_setting("admin_id")   # fallback: first person to /start
+def taken(column, uid):
+    return {r[0] for r in db.execute(
+        f"SELECT {column} FROM users WHERE {column} IS NOT NULL AND user_id!=?", (uid,))}
 
 
-def unique_pseudonym() -> str:
-    for _ in range(500):
-        name = silly_name()
-        if not q1("SELECT 1 FROM members WHERE lower(pseudonym)=lower(?)", name):
-            return name
-    return f"{silly_name()} #{random.randint(10, 99)}"
+# ───────────────────────────── reply threading (memory only) ─────────────────────────────
+# Maps each relayed message to its copies so swipe-to-reply works for everyone.
+# Holds only message numbers — no text, no sender — and is gone after a restart.
+
+_post_ids = itertools.count(1)
+POSTS: "OrderedDict[int, dict[int, int]]" = OrderedDict()     # post -> {chat_id: msg_id}
+LOOKUP: dict[tuple[int, int], int] = {}                        # (chat_id, msg_id) -> post
 
 
-def unique_avatar(exclude=None) -> str:
-    used = {r["avatar"] for r in q("SELECT avatar FROM members WHERE active=1")}
-    free = [a for a in AVATARS if a not in used and a != exclude]
-    return random.choice(free or [a for a in AVATARS if a != exclude])
+def new_post() -> int:
+    pid = next(_post_ids)
+    POSTS[pid] = {}
+    while len(POSTS) > REPLY_MEMORY:
+        _, old = POSTS.popitem(last=False)
+        for chat_id, msg_id in old.items():
+            LOOKUP.pop((chat_id, msg_id), None)
+    return pid
 
 
-# ───────────────────────────── formatting ─────────────────────────────
+def remember(pid, chat_id, msg_id):
+    if pid in POSTS:
+        POSTS[pid].setdefault(chat_id, msg_id)
+        LOOKUP[(chat_id, msg_id)] = pid
+
+
+# ───────────────────────────── look and feel ─────────────────────────────
 
 esc = html.escape
 
 
-def plate(m) -> str:
-    """The name tag shown above every relayed message."""
-    crown = "👑 " if m["crowned"] else ""
-    return f"{m['avatar']} <b>{crown}{esc(m['pseudonym'])}</b>"
+def plate(u) -> str:
+    """Name tag, e.g.  💜 🦊 Disco Pickle 💜"""
+    core = f"{u['emoji']} <b>{esc(u['name'])}</b>"
+    return f"{u['color']} {core} {u['color']}" if u["color"] else core
 
 
-def plate_plain(m) -> str:
-    return f"{m['avatar']} {m['pseudonym']}"
+def card(u, body_html: str) -> str:
+    """How a relayed message looks: the name tag, then the message in a quote box."""
+    head = plate(u)
+    body = (body_html or "").strip()
+    if not body:
+        return head
+    if "<blockquote" in body or "<pre" in body:      # Telegram can't nest these
+        return f"{head}\n\n{body}"
+    return f"{head}\n<blockquote>{body}</blockquote>"
 
 
-HELP = (
-    f"🎄 <b>{CHAT_TITLE}</b> — anonymous elf chat\n\n"
-    "Anything you send me is passed on to everyone else under your secret name. "
-    "Swipe to reply to a message and the reply threads for everyone.\n\n"
-    "<b>Your disguise</b>\n"
-    "/reroll — get a new random name\n"
-    "/name <i>Your Silly Name</i> — pick your own name\n"
-    "/avatar — get a new emoji avatar\n"
-    "/realname <i>Anna</i> — the real name used in the Guess Who game\n"
-    "/me — see your current disguise\n\n"
-    "<b>Everyone</b>\n"
-    "/who — list of all elves in disguise\n"
-    "/guess — continue your Guess Who cards\n"
-    "/leave — leave the chat\n"
-)
+def menu_text(u):
+    return t(u["lang"], "menu", title=esc(CHAT_TITLE), plate=plate(u), count=seats_taken())
 
-ADMIN_HELP = (
-    "\n<b>Admin</b>\n"
-    "/guessgame — open the Guess Who round\n"
-    "/progress — how many guesses each elf has made\n"
-    "/reveal — unmask everyone and crown the Secret Santa of the Year\n"
-    "/resetgame — wipe guesses and start over\n"
-)
+
+def kb(rows):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=text, callback_data=data) for text, data in row] for row in rows
+    ])
+
+
+def menu_kb(lang):
+    return kb([
+        [(t(lang, "b_members"), "m:members"), (t(lang, "b_help"), "m:help")],
+        [(t(lang, "b_name"), "m:name"), (t(lang, "b_avatar"), "m:avatar")],
+        [(t(lang, "b_color"), "m:color"), (t(lang, "b_lang"), "m:lang")],
+        [(t(lang, "b_privacy"), "m:privacy")],
+    ])
+
+
+def back_kb(lang, label="b_back"):
+    return kb([[(t(lang, label), "m:back")]])
+
+
+def name_prompt_kb(lang, cancel=False):
+    rows = [[(t(lang, "b_ideas"), "ideas")]]
+    if cancel:
+        rows.append([(t(lang, "b_cancel"), "m:back")])
+    return kb(rows)
+
+
+def ideas_kb(uid, lang, cancel=False):
+    pool = IDEAS.get(lang, IDEAS["en"])
+    used = {n.lower() for n in taken("name", uid)}
+    free = [i for i, n in enumerate(pool) if n.lower() not in used]
+    pick = random.sample(free, min(6, len(free)))
+    rows = [[(pool[i], f"idea:{lang}:{i}")] for i in pick]
+    rows.append([(t(lang, "b_more"), "ideas")])
+    if cancel:
+        rows.append([(t(lang, "b_cancel"), "m:back")])
+    return kb(rows)
+
+
+def lang_kb(with_back=None):
+    rows = [[(label, f"lang:{code}")] for code, label in LANGS.items()]
+    if with_back:
+        rows.append([(t(with_back, "b_back"), "m:back")])
+    return kb(rows)
+
+
+def grid_kb(items, prefix, uid, column, lang=None, cancel=False, per_row=5):
+    used = taken(column, uid)
+    free = [(e, f"{prefix}:{i}") for i, e in enumerate(items) if e not in used]
+    rows = [free[i:i + per_row] for i in range(0, len(free), per_row)]
+    if cancel:
+        rows.append([(t(lang, "b_cancel"), "m:back")])
+    return kb(rows)
+
+
+def emoji_kb(uid, lang=None, cancel=False):
+    return grid_kb(EMOJIS, "emo", uid, "emoji", lang, cancel)
+
+
+def color_kb(uid, lang=None, cancel=False):
+    return grid_kb(COLORS, "col", uid, "color", lang, cancel, per_row=4)
+
+
+def menu_button(lang):
+    return ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text=t(lang, "b_menu"))]],
+                               resize_keyboard=True, is_persistent=True)
+
 
 # ───────────────────────────── bot setup ─────────────────────────────
 
@@ -214,375 +517,260 @@ private = F.chat.type == "private"
 async def safe_send(chat_id, text, **kw):
     try:
         return await bot.send_message(chat_id, text, **kw)
-    except TelegramForbiddenError:          # user blocked the bot
-        run("UPDATE members SET active=0 WHERE user_id=?", chat_id)
+    except TelegramForbiddenError:              # they blocked the bot; keep their seat
+        run("UPDATE users SET active=0 WHERE user_id=?", chat_id)
     except TelegramBadRequest as e:
-        log.warning("send to %s failed: %s", chat_id, e)
+        log.warning("send failed: %s", e)
     return None
 
 
-async def broadcast(text, exclude=None, **kw):
-    for m in active_members():
+async def notify(key, exclude=None, **kw):
+    """Send a system notice to every member, each in their own language."""
+    for m in reachable():
         if m["user_id"] != exclude:
-            await safe_send(m["user_id"], text, **kw)
-            await asyncio.sleep(0.04)       # stay well under Telegram's rate limit
+            await safe_send(m["user_id"], t(m["lang"], key, **kw))
+            await asyncio.sleep(0.04)
 
 
-# ───────────────────────────── joining & identity ─────────────────────────────
+async def notify_change(old, new):
+    text = f"🎭 {plate(old)}  ➜  {plate(new)}"
+    for m in reachable():
+        if m["user_id"] != new["user_id"]:
+            await safe_send(m["user_id"], text)
+            await asyncio.sleep(0.04)
+
+
+async def safe_edit(cb: CallbackQuery, text, markup=None):
+    try:
+        await cb.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest:
+        pass
+
+
+# ───────────────────────────── joining ─────────────────────────────
 
 @dp.message(CommandStart(), private)
 async def cmd_start(message: Message):
     uid = message.from_user.id
-    m = member(uid)
-    if not ADMIN_IDS and get_setting("admin_id") is None:
-        set_setting("admin_id", uid)
+    u = user(uid)
 
-    if m and m["active"]:
-        await message.answer(f"You're already in disguise as {plate(m)} 🕵️\n\n" + HELP)
+    if u and u["stage"] == "done":
+        run("UPDATE users SET active=1, awaiting=NULL WHERE user_id=?", uid)
+        await message.answer(t(u["lang"], "b_menu"), reply_markup=menu_button(u["lang"]))
+        await message.answer(menu_text(u), reply_markup=menu_kb(u["lang"]))
         return
 
-    if m:   # coming back after /leave
-        run("UPDATE members SET active=1, avatar=? WHERE user_id=?", unique_avatar(), uid)
+    if seats_taken() >= MAX_MEMBERS:
+        await message.answer(t(u["lang"], "full") if u and u["lang"] else FULL_ALL,
+                             reply_markup=ReplyKeyboardRemove())
+        return
+
+    if not u:
+        run("INSERT INTO users(user_id) VALUES(?)", uid)
     else:
-        run("INSERT INTO members(user_id, pseudonym, avatar, real_name, joined_at) "
-            "VALUES(?,?,?,?,?)",
-            uid, unique_pseudonym(), unique_avatar(),
-            (message.from_user.first_name or "Mystery Elf")[:40], int(time.time()))
-    m = member(uid)
-
-    count = len(active_members())
-    await message.answer(
-        f"🎅 Welcome to <b>{esc(CHAT_TITLE)}</b>!\n\n"
-        f"From now on you are\n\n{plate(m)}\n\n"
-        f"There are {count} elves here. Nobody can see who you are — everything you send "
-        "me goes to the others under your secret name.\n\n"
-        "Don't like the name? /reroll or /name <i>Something Silly</i>.\n\n"
-        "<b>One last thing:</b> type your <b>real first name</b> as your friends know it. "
-        "It stays secret until the big reveal at the end of the Guess Who game."
-    )
-    if m["awaiting_real"] == 0:
-        run("UPDATE members SET awaiting_real=1 WHERE user_id=?", uid)
-    await broadcast(f"✨ {plate(m)} has sneaked into the workshop!", exclude=uid)
+        run("UPDATE users SET stage='lang' WHERE user_id=?", uid)
+    await message.answer(WELCOME, reply_markup=lang_kb())
 
 
-@dp.message(Command("help"), private)
-async def cmd_help(message: Message):
-    text = HELP + (ADMIN_HELP if is_admin(message.from_user.id) else "")
-    await message.answer(text)
+@dp.callback_query(F.data.startswith("lang:"))
+async def on_lang(cb: CallbackQuery):
+    uid, lang = cb.from_user.id, cb.data.split(":", 1)[1]
+    u = user(uid)
+    if not u or lang not in LANGS:
+        return await cb.answer()
+    run("UPDATE users SET lang=? WHERE user_id=?", lang, uid)
+    await cb.answer(LANGS[lang])
 
-
-@dp.message(Command("me"), private)
-async def cmd_me(message: Message):
-    m = member(message.from_user.id)
-    if not m:
-        return await message.answer("Tap /start to join first.")
-    await message.answer(f"You are {plate(m)}\nReal name (secret): <tg-spoiler>{esc(m['real_name'])}</tg-spoiler>")
-
-
-def renames_locked() -> bool:
-    return game_state() == "open"
-
-
-async def announce_rename(old, new):
-    await broadcast(f"🎭 {plate(old)} is now known as {plate(new)}", exclude=new["user_id"])
-
-
-@dp.message(Command("reroll"), private)
-async def cmd_reroll(message: Message):
-    m = member(message.from_user.id)
-    if not m:
-        return await message.answer("Tap /start to join first.")
-    if renames_locked():
-        return await message.answer("🔒 Names are frozen while the Guess Who game is running.")
-    run("UPDATE members SET pseudonym=? WHERE user_id=?", unique_pseudonym(), m["user_id"])
-    new = member(m["user_id"])
-    await message.answer(f"Poof! You are now {plate(new)}\n/reroll again if you like.")
-    await announce_rename(m, new)
-
-
-@dp.message(Command("name"), private)
-async def cmd_name(message: Message, command: CommandObject):
-    m = member(message.from_user.id)
-    if not m:
-        return await message.answer("Tap /start to join first.")
-    if renames_locked():
-        return await message.answer("🔒 Names are frozen while the Guess Who game is running.")
-    name = " ".join((command.args or "").split())[:32]
-    if len(name) < 2:
-        return await message.answer("Usage: /name Baroness Von Sprinkles")
-    if q1("SELECT 1 FROM members WHERE lower(pseudonym)=lower(?) AND user_id!=?", name, m["user_id"]):
-        return await message.answer("Another elf already has that name 😬 Try another.")
-    run("UPDATE members SET pseudonym=? WHERE user_id=?", name, m["user_id"])
-    new = member(m["user_id"])
-    await message.answer(f"Done! You are now {plate(new)}")
-    await announce_rename(m, new)
-
-
-@dp.message(Command("avatar"), private)
-async def cmd_avatar(message: Message):
-    m = member(message.from_user.id)
-    if not m:
-        return await message.answer("Tap /start to join first.")
-    if renames_locked():
-        return await message.answer("🔒 Avatars are frozen while the Guess Who game is running.")
-    run("UPDATE members SET avatar=? WHERE user_id=?", unique_avatar(exclude=m["avatar"]), m["user_id"])
-    new = member(m["user_id"])
-    await message.answer(f"New look: {plate(new)}")
-    await announce_rename(m, new)
-
-
-def real_name_taken(name, uid) -> bool:
-    return bool(q1("SELECT 1 FROM members WHERE lower(real_name)=lower(?) AND user_id!=? AND active=1",
-                   name, uid))
-
-
-@dp.message(Command("realname"), private)
-async def cmd_realname(message: Message, command: CommandObject):
-    m = member(message.from_user.id)
-    if not m:
-        return await message.answer("Tap /start to join first.")
-    if renames_locked():
-        return await message.answer("🔒 Real names are frozen while the Guess Who game is running.")
-    name = " ".join((command.args or "").split())[:40]
-    if len(name) < 2:
-        return await message.answer("Usage: /realname Anna")
-    if real_name_taken(name, m["user_id"]):
-        return await message.answer("Someone already uses that name — add a last initial, e.g. <i>Anna K</i>.")
-    run("UPDATE members SET real_name=?, awaiting_real=0 WHERE user_id=?", name, m["user_id"])
-    await message.answer(f"Got it — your secret real name is <tg-spoiler>{esc(name)}</tg-spoiler> 🤫")
-
-
-@dp.message(Command("who"), private)
-async def cmd_who(message: Message):
-    ms = active_members()
-    lines = [f"🎄 <b>{len(ms)} elves in disguise</b>\n"] + [plate(m) for m in ms]
-    await message.answer("\n".join(lines))
-
-
-@dp.message(Command("leave"), private)
-async def cmd_leave(message: Message):
-    m = member(message.from_user.id)
-    if not m or not m["active"]:
+    if u["stage"] == "done":                   # changing language from the menu
+        await safe_edit(cb, menu_text(user(uid)), menu_kb(lang))
+        await cb.message.answer("✅ " + LANGS[lang], reply_markup=menu_button(lang))
         return
-    run("UPDATE members SET active=0 WHERE user_id=?", m["user_id"])
-    await message.answer("You've left the workshop. Tap /start to come back any time.")
-    await broadcast(f"👋 {plate(m)} slipped out through the chimney.")
+
+    if seats_taken() >= MAX_MEMBERS:
+        return await safe_edit(cb, t(lang, "full"))
+    run("UPDATE users SET stage='name' WHERE user_id=?", uid)
+    await safe_edit(cb, f"✅ {LANGS[lang]}")
+    await cb.message.answer(t(lang, "intro", title=esc(CHAT_TITLE)))
+    await cb.message.answer(t(lang, "privacy"))
+    await cb.message.answer(name_rules(lang, "ask_name"), reply_markup=name_prompt_kb(lang))
 
 
-@dp.message(Command("myid"), private)
-async def cmd_myid(message: Message):
-    await message.answer(f"Your Telegram ID: <code>{message.from_user.id}</code>")
+def check_name(raw, u):
+    """Returns (clean_name, None) or (None, error_text)."""
+    lang = u["lang"]
+    name = " ".join((raw or "").split())
+    if not raw or name.startswith("/"):
+        key = "ask_name" if u["stage"] == "name" else "rename"
+        return None, name_rules(lang, key)
+    if not NAME_MIN <= len(name) <= NAME_MAX:
+        return None, name_rules(lang, "name_len")
+    if name_taken(name, u["user_id"]):
+        return None, t(lang, "name_taken")
+    return name, None
 
 
-# ───────────────────────────── Guess Who game ─────────────────────────────
-
-def targets_for(guesser_id):
-    """Everyone except the guesser, in a stable order."""
-    return [m for m in active_members() if m["user_id"] != guesser_id]
-
-
-def guess_keyboard(guesser_id, target_id, chosen=None):
-    options = sorted(targets_for(guesser_id), key=lambda m: m["real_name"].lower())
-    buttons = [
-        InlineKeyboardButton(
-            text=("✅ " if o["user_id"] == chosen else "") + o["real_name"],
-            callback_data=f"g:{target_id}:{o['user_id']}",
-        )
-        for o in options
-    ]
-    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+async def apply_name(message: Message, u, name):
+    """Save a valid name, during setup or when renaming from the menu."""
+    uid, lang = u["user_id"], u["lang"]
+    if u["stage"] == "name":
+        run("UPDATE users SET name=?, stage='emoji' WHERE user_id=?", name, uid)
+        await message.answer(t(lang, "ask_emoji", name=esc(name)), reply_markup=emoji_kb(uid))
+    else:
+        run("UPDATE users SET name=?, awaiting=NULL WHERE user_id=?", name, uid)
+        new = user(uid)
+        await message.answer(menu_text(new), reply_markup=menu_kb(lang))
+        await notify_change(u, new)
 
 
-def next_unanswered(guesser_id):
-    done = {r["target_id"] for r in q("SELECT target_id FROM guesses WHERE guesser_id=?", guesser_id)}
-    for t in targets_for(guesser_id):
-        if t["user_id"] not in done:
-            return t
-    return None
+def choosing_name(u) -> bool:
+    return bool(u) and (u["stage"] == "name" or (u["stage"] == "done" and u["awaiting"] == "rename"))
 
 
-async def send_card(guesser_id) -> bool:
-    t = next_unanswered(guesser_id)
-    if not t:
-        return False
-    total = len(targets_for(guesser_id))
-    done = total - sum(1 for x in targets_for(guesser_id)
-                       if not q1("SELECT 1 FROM guesses WHERE guesser_id=? AND target_id=?",
-                                 guesser_id, x["user_id"]))
-    await safe_send(
-        guesser_id,
-        f"🕵️ <b>Card {done + 1} of {total}</b>\n\nWho is really hiding behind\n\n{plate(t)} ?",
-        reply_markup=guess_keyboard(guesser_id, t["user_id"]),
-    )
-    return True
-
-
-@dp.message(Command("guessgame"), private)
-async def cmd_guessgame(message: Message):
-    if not is_admin(message.from_user.id):
+@dp.callback_query(F.data == "ideas")
+async def on_ideas(cb: CallbackQuery):
+    u = user(cb.from_user.id)
+    await cb.answer()
+    if not choosing_name(u):
         return
-    if game_state() == "open":
-        return await message.answer("The game is already running. /progress or /reveal.")
-    ms = active_members()
-    if len(ms) < 3:
-        return await message.answer("Need at least 3 elves to play.")
-    missing = [m for m in ms if m["awaiting_real"]]
-    if missing:
-        names = "\n".join(plate(m) for m in missing)
-        await message.answer(f"⚠️ These elves haven't typed their real name yet "
-                             f"(their Telegram first name will be used):\n{names}")
-        run("UPDATE members SET awaiting_real=0 WHERE active=1")
-    run("DELETE FROM guesses")
-    set_setting("game", "open")
-    await broadcast(
-        "🎁🎁🎁 <b>GUESS WHO — the game is ON!</b> 🎁🎁🎁\n\n"
-        f"For each of the {len(ms) - 1} other elves, guess the real person behind the disguise. "
-        "You can change an answer by tapping another name, right up until the reveal.\n\n"
-        f"Whoever gets the most right becomes\n👑 <b>Secret Santa of the Year {YEAR}</b> 👑\n\n"
-        "Names and avatars are frozen until the reveal. Good luck, detective! 🔍"
-    )
-    for m in ms:
-        await send_card(m["user_id"])
-        await asyncio.sleep(0.05)
+    await safe_edit(cb, t(u["lang"], "ideas"),
+                    ideas_kb(u["user_id"], u["lang"], cancel=u["stage"] == "done"))
 
 
-@dp.message(Command("guess"), private)
-async def cmd_guess(message: Message):
-    uid = message.from_user.id
-    if game_state() != "open":
-        return await message.answer("No Guess Who game is running right now.")
-    if not await send_card(uid):
-        await message.answer("✅ You've guessed everyone! Tap any old card to change an answer. "
-                             "Now wait for the grand reveal… 🥁")
+@dp.callback_query(F.data.startswith("idea:"))
+async def on_idea(cb: CallbackQuery):
+    u = user(cb.from_user.id)
+    if not choosing_name(u):
+        return await cb.answer()
+    try:
+        _, lang, i = cb.data.split(":")
+        idea = IDEAS[lang][int(i)]
+    except (ValueError, KeyError, IndexError):
+        return await cb.answer()
+    name, error = check_name(idea, u)
+    if error:
+        await cb.answer(error, show_alert=True)
+        return await safe_edit(cb, t(u["lang"], "ideas"),
+                               ideas_kb(u["user_id"], u["lang"], cancel=u["stage"] == "done"))
+    await cb.answer(name)
+    await safe_edit(cb, f"✅ <b>{esc(name)}</b>")
+    await apply_name(cb.message, u, name)
 
 
-@dp.callback_query(F.data.startswith("g:"))
-async def on_guess(cb: CallbackQuery):
+async def pick_from_grid(cb: CallbackQuery, items, column, kb_fn, taken_key):
+    """Shared logic for the emoji and color pickers. Returns (user, value) or (None, None)."""
     uid = cb.from_user.id
-    if game_state() != "open":
-        return await cb.answer("The guessing is closed!", show_alert=True)
+    u = user(uid)
     try:
-        _, target_id, guessed_id = cb.data.split(":")
-        target_id, guessed_id = int(target_id), int(guessed_id)
-    except ValueError:
+        value = items[int(cb.data.split(":", 1)[1])]
+    except (ValueError, IndexError):
+        await cb.answer()
+        return None, None
+    if not u:
+        await cb.answer()
+        return None, None
+    if value in taken(column, uid):
+        await cb.answer(t(u["lang"], taken_key), show_alert=True)
+        try:
+            await cb.message.edit_reply_markup(
+                reply_markup=kb_fn(uid, u["lang"], cancel=u["stage"] == "done"))
+        except TelegramBadRequest:
+            pass
+        return None, None
+    await cb.answer(value)
+    return u, value
+
+
+@dp.callback_query(F.data.startswith("emo:"))
+async def on_emoji(cb: CallbackQuery):
+    u, emoji = await pick_from_grid(cb, EMOJIS, "emoji", emoji_kb, "emoji_taken")
+    if not u or u["stage"] not in ("emoji", "done"):
+        return
+    uid, lang = u["user_id"], u["lang"]
+    run("UPDATE users SET emoji=? WHERE user_id=?", emoji, uid)
+    if u["stage"] == "done":                   # changing avatar from the menu
+        new = user(uid)
+        await safe_edit(cb, menu_text(new), menu_kb(lang))
+        return await notify_change(u, new)
+    run("UPDATE users SET stage='color' WHERE user_id=?", uid)
+    await safe_edit(cb, f"✅ {emoji}")
+    await cb.message.answer(t(lang, "ask_color"), reply_markup=color_kb(uid))
+
+
+@dp.callback_query(F.data.startswith("col:"))
+async def on_color(cb: CallbackQuery):
+    u, color = await pick_from_grid(cb, COLORS, "color", color_kb, "color_taken")
+    if not u or u["stage"] not in ("color", "done"):
+        return
+    uid, lang = u["user_id"], u["lang"]
+
+    if u["stage"] == "done":                   # changing color from the menu
+        run("UPDATE users SET color=? WHERE user_id=?", color, uid)
+        new = user(uid)
+        await safe_edit(cb, menu_text(new), menu_kb(lang))
+        return await notify_change(u, new)
+
+    # finishing setup — check the seat limit one last time
+    if seats_taken() >= MAX_MEMBERS:
+        return await safe_edit(cb, t(lang, "full"))
+    run("UPDATE users SET color=?, stage='done', active=1, "
+        "seat=(SELECT COALESCE(MAX(seat), 0) + 1 FROM users) WHERE user_id=?", color, uid)
+    u = user(uid)
+    count = seats_taken()
+    await safe_edit(cb, f"✅ {color}")
+    await cb.message.answer(t(lang, "done", plate=plate(u)), reply_markup=menu_button(lang))
+    await cb.message.answer(menu_text(u), reply_markup=menu_kb(lang))
+    await notify("joined", exclude=uid, plate=plate(u), count=count)
+    if count >= MAX_MEMBERS:
+        await notify("complete")
+
+
+# ───────────────────────────── menu ─────────────────────────────
+
+@dp.message(Command("menu", "help"), private)
+async def cmd_menu(message: Message):
+    u = user(message.from_user.id)
+    if not u or u["stage"] != "done":
+        return await cmd_start(message)
+    run("UPDATE users SET awaiting=NULL WHERE user_id=?", u["user_id"])
+    if message.text.startswith("/help"):
+        return await message.answer(t(u["lang"], "help"), reply_markup=back_kb(u["lang"]))
+    await message.answer(menu_text(u), reply_markup=menu_kb(u["lang"]))
+
+
+@dp.callback_query(F.data.startswith("m:"))
+async def on_menu(cb: CallbackQuery):
+    uid = cb.from_user.id
+    u = user(uid)
+    if not u or u["stage"] != "done":
         return await cb.answer()
-    if not member(uid) or target_id == uid:
-        return await cb.answer()
+    lang, action = u["lang"], cb.data[2:]
+    await cb.answer()
+    if action != "name":
+        run("UPDATE users SET awaiting=NULL WHERE user_id=?", uid)
 
-    first_time = not q1("SELECT 1 FROM guesses WHERE guesser_id=? AND target_id=?", uid, target_id)
-    run("INSERT INTO guesses(guesser_id, target_id, guessed_id) VALUES(?,?,?) "
-        "ON CONFLICT(guesser_id, target_id) DO UPDATE SET guessed_id=excluded.guessed_id",
-        uid, target_id, guessed_id)
-    g = member(guessed_id)
-    await cb.answer(f"Locked in: {g['real_name'] if g else '?'}")
-    try:
-        await cb.message.edit_reply_markup(reply_markup=guess_keyboard(uid, target_id, guessed_id))
-    except TelegramBadRequest:
-        pass
-
-    if first_time and not await send_card(uid):
-        await safe_send(uid, "🎉 <b>All cards done!</b> You can still tap any card above to change "
-                             "your mind. Now we wait for the grand reveal… 🥁")
-        for a in active_members():
-            if is_admin(a["user_id"]):
-                me = member(uid)
-                await safe_send(a["user_id"], f"📝 {plate(me)} finished guessing.")
-
-
-@dp.message(Command("progress"), private)
-async def cmd_progress(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    ms = active_members()
-    lines = [f"📊 <b>Guess Who progress</b> ({game_state()})\n"]
-    for m in ms:
-        n = q1("SELECT COUNT(*) c FROM guesses WHERE guesser_id=?", m["user_id"])["c"]
-        total = len(ms) - 1
-        lines.append(f"{'✅' if n >= total else '⏳'} {plate(m)} — {n}/{total}")
-    await message.answer("\n".join(lines))
-
-
-@dp.message(Command("resetgame"), private)
-async def cmd_resetgame(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    run("DELETE FROM guesses")
-    run("UPDATE members SET crowned=0")
-    set_setting("game", "off")
-    await message.answer("Game reset. Names can change again. /guessgame to start a new round.")
-
-
-@dp.message(Command("reveal"), private)
-async def cmd_reveal(message: Message):
-    if not is_admin(message.from_user.id):
-        return
-    if game_state() != "open":
-        return await message.answer("Start a round with /guessgame first.")
-    set_setting("game", "revealed")
-    ms = active_members()
-    by_id = {m["user_id"]: m for m in ms}
-
-    # scores
-    scores = []
-    for m in ms:
-        rows = q("SELECT target_id, guessed_id FROM guesses WHERE guesser_id=?", m["user_id"])
-        right = sum(1 for r in rows if r["target_id"] == r["guessed_id"] and r["target_id"] in by_id)
-        scores.append((right, len(rows), m))
-    scores.sort(key=lambda s: (-s[0], s[2]["real_name"].lower()))
-    total = len(ms) - 1
-
-    await broadcast("🥁🥁🥁\n\n🎭 <b>THE GRAND UNMASKING</b> 🎭\n\nGuessing is closed. "
-                    "Masks off in 3… 2… 1…")
-    await asyncio.sleep(3)
-
-    order = ms[:]
-    random.shuffle(order)
-    for m in order:
-        # how many people guessed this elf correctly
-        fooled = q1("SELECT COUNT(*) c FROM guesses WHERE target_id=? AND guessed_id!=target_id",
-                    m["user_id"])["c"]
-        caught = q1("SELECT COUNT(*) c FROM guesses WHERE target_id=? AND guessed_id=target_id",
-                    m["user_id"])["c"]
-        await broadcast(f"{plate(m)}\n   ➜ is… <b>{esc(m['real_name'])}</b>!\n"
-                        f"   <i>spotted by {caught}, fooled {fooled}</i>")
-        await asyncio.sleep(2)
-
-    # best disguise = fooled the most people
-    disguise = max(ms, key=lambda m: q1(
-        "SELECT COUNT(*) c FROM guesses WHERE target_id=? AND guessed_id!=target_id", m["user_id"])["c"])
-
-    medals = ["🥇", "🥈", "🥉"]
-    board = ["🏆 <b>LEADERBOARD</b>\n"]
-    rank, prev = 0, None
-    for i, (right, answered, m) in enumerate(scores):
-        if right != prev:
-            rank, prev = i, right
-        icon = medals[rank] if rank < 3 else "▫️"
-        board.append(f"{icon} <b>{esc(m['real_name'])}</b> ({m['avatar']} {esc(m['pseudonym'])}) — "
-                     f"{right}/{total}")
-    await broadcast("\n".join(board))
-    await asyncio.sleep(3)
-
-    best = scores[0][0] if scores else 0
-    winners = [m for right, _, m in scores if right == best] if best > 0 else []
-    if winners:
-        for w in winners:
-            run("UPDATE members SET crowned=1 WHERE user_id=?", w["user_id"])
-        names = " and ".join(f"<b>{esc(w['real_name'])}</b>" for w in winners)
-        title = "Secret Santas of the Year" if len(winners) > 1 else "Secret Santa of the Year"
-        await broadcast(
-            "🎆🎆🎆\n\n"
-            f"👑 {names} {'are' if len(winners) > 1 else 'is'} our\n"
-            f"<b>{title} {YEAR}!</b> 👑\n\n"
-            f"with {best} out of {total} correct guesses. All hail the master detective"
-            f"{'s' if len(winners) > 1 else ''}! 🎅\n\n"
-            f"🎭 Best disguise award: <b>{esc(disguise['real_name'])}</b> "
-            f"({disguise['avatar']} {esc(disguise['pseudonym'])})"
-        )
-    else:
-        await broadcast("Nobody guessed a single elf correctly… the disguises win! 🎭🎄")
-    await broadcast("The chat stays open — keep the jokes coming. /reroll is unlocked again. 🎄")
+    if action == "back":
+        await safe_edit(cb, menu_text(u), menu_kb(lang))
+    elif action == "members":
+        lines = []
+        for m in members():
+            me = f"  · <i>{t(lang, 'you')}</i>" if m["user_id"] == uid else ""
+            lines.append(f"{plate(m)}{me}")
+        lines += ["▫️ …"] * (MAX_MEMBERS - len(lines))
+        await safe_edit(cb, t(lang, "members", count=seats_taken(), list="\n".join(lines)),
+                        back_kb(lang))
+    elif action == "help":
+        await safe_edit(cb, t(lang, "help"), back_kb(lang))
+    elif action == "privacy":
+        await safe_edit(cb, t(lang, "privacy"), back_kb(lang))
+    elif action == "name":
+        run("UPDATE users SET awaiting='rename' WHERE user_id=?", uid)
+        await safe_edit(cb, name_rules(lang, "rename"), name_prompt_kb(lang, cancel=True))
+    elif action == "avatar":
+        await safe_edit(cb, t(lang, "new_avatar"), emoji_kb(uid, lang, cancel=True))
+    elif action == "color":
+        await safe_edit(cb, t(lang, "new_color"), color_kb(uid, lang, cancel=True))
+    elif action == "lang":
+        await safe_edit(cb, t(lang, "lang_pick"), lang_kb(with_back=lang))
 
 
 # ───────────────────────────── the relay ─────────────────────────────
@@ -590,114 +778,111 @@ async def cmd_reveal(message: Message):
 CAPTION_TYPES = ("photo", "video", "animation", "document", "audio", "voice")
 
 
-def record_copy(post_id, chat_id, msg_id):
-    run("INSERT OR IGNORE INTO copies(post_id, chat_id, msg_id) VALUES(?,?,?)", post_id, chat_id, msg_id)
-
-
-def post_of(chat_id, msg_id):
-    row = q1("SELECT post_id FROM copies WHERE chat_id=? AND msg_id=?", chat_id, msg_id)
-    return row["post_id"] if row else None
-
-
-def copy_in(post_id, chat_id):
-    row = q1("SELECT msg_id FROM copies WHERE post_id=? AND chat_id=? ORDER BY msg_id LIMIT 1",
-             post_id, chat_id)
-    return row["msg_id"] if row else None
-
-
-async def deliver(message: Message, to: int, header: str, rp):
+async def deliver(message: Message, to: int, sender, rp):
     """Send one member their copy of a message. Returns the new message ids."""
     if message.text:
-        sent = await bot.send_message(to, f"{header}\n{message.html_text}", reply_parameters=rp)
-        return [sent.message_id]
+        try:
+            sent = await bot.send_message(to, card(sender, message.html_text), reply_parameters=rp)
+            return [sent.message_id]
+        except TelegramBadRequest:
+            pass                                # too long / odd formatting → fallback below
 
-    if any(getattr(message, t) for t in CAPTION_TYPES):
-        caption = header + (f"\n{message.html_text}" if message.caption else "")
-        sent = await bot.copy_message(to, message.chat.id, message.message_id,
-                                      caption=caption[:1024], reply_parameters=rp)
-        return [sent.message_id]
+    elif any(getattr(message, k) for k in CAPTION_TYPES):
+        caption = card(sender, message.html_text if message.caption else "")
+        if len(caption) <= 1024:
+            try:
+                sent = await bot.copy_message(to, message.chat.id, message.message_id,
+                                              caption=caption, reply_parameters=rp)
+                return [sent.message_id]
+            except TelegramBadRequest:
+                pass
 
-    # stickers, video notes, dice, locations… can't carry a caption: name tag first
-    tag = await bot.send_message(to, header, reply_parameters=rp)
+    # stickers, video notes, long texts…: name tag first, then the message as a reply to it
+    tag = await bot.send_message(to, plate(sender), reply_parameters=rp)
     sent = await bot.copy_message(to, message.chat.id, message.message_id,
                                   reply_parameters=ReplyParameters(message_id=tag.message_id))
     return [tag.message_id, sent.message_id]
 
 
 @dp.message(private)
-async def relay(message: Message):
+async def on_message(message: Message):
     uid = message.from_user.id
-    m = member(uid)
-    if not m or not m["active"]:
-        return await message.answer("👋 Tap /start to join the anonymous elf chat.")
+    u = user(uid)
+    if not u:
+        if seats_taken() >= MAX_MEMBERS:
+            return await message.answer(FULL_ALL)
+        return await message.answer(WELCOME, reply_markup=lang_kb())
+    lang = u["lang"]
 
-    # first message after joining = their real name
-    if m["awaiting_real"] and message.text and not message.text.startswith("/"):
-        name = " ".join(message.text.split())[:40]
-        if real_name_taken(name, uid):
-            return await message.answer("Someone already uses that name — add a last initial, e.g. <i>Anna K</i>.")
-        run("UPDATE members SET real_name=?, awaiting_real=0 WHERE user_id=?", name, uid)
-        await message.answer(
-            f"Perfect, <tg-spoiler>{esc(name)}</tg-spoiler> 🤫 Your secret is safe.\n\n"
-            "Now say hi — everything you send goes to everyone as "
-            f"{plate(m)}\n\n/help shows all the tricks.")
-        if game_state() == "open":
-            await send_card(uid)
-        return
+    # ── setup steps ──
+    if u["stage"] == "lang":
+        return await message.answer(WELCOME, reply_markup=lang_kb())
+    if u["stage"] in ("emoji", "color"):
+        kb_fn = emoji_kb if u["stage"] == "emoji" else color_kb
+        return await message.answer(t(lang, "finish_setup"), reply_markup=kb_fn(uid))
 
+    # ── menu button ──
+    if u["stage"] == "done" and message.text and message.text.strip() in MENU_LABELS:
+        run("UPDATE users SET awaiting=NULL WHERE user_id=?", uid)
+        return await message.answer(menu_text(u), reply_markup=menu_kb(lang))
+
+    # ── typing a name (first time or renaming) ──
+    if choosing_name(u):
+        name, error = check_name(message.text, u)
+        if error:
+            return await message.answer(error, reply_markup=name_prompt_kb(lang, cancel=u["stage"] == "done"))
+        return await apply_name(message, u, name)
+
+    # ── a normal message: pass it on ──
+    if not u["active"]:
+        run("UPDATE users SET active=1 WHERE user_id=?", uid)
     if message.text and message.text.startswith("/"):
-        return await message.answer("Unknown command — try /help")
-
+        return await message.answer(menu_text(u), reply_markup=menu_kb(lang))
     if message.poll:
-        return await message.answer("Polls can't be passed on anonymously, sorry! Ask in a message instead.")
+        return await message.answer(t(lang, "no_polls"))
 
-    run("INSERT INTO posts(sender_id, created_at) VALUES(?,?)", uid, int(time.time()))
-    post_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
-    record_copy(post_id, uid, message.message_id)
+    pid = new_post()
+    remember(pid, uid, message.message_id)
+    reply_pid = LOOKUP.get((uid, message.reply_to_message.message_id)) if message.reply_to_message else None
 
-    reply_post = None
-    if message.reply_to_message:
-        reply_post = post_of(uid, message.reply_to_message.message_id)
-
-    header = plate(m)
     delivered = 0
-    for r in active_members():
+    for r in reachable():
         if r["user_id"] == uid:
             continue
         rp = None
-        if reply_post:
-            target = copy_in(reply_post, r["user_id"])
-            if target:
-                rp = ReplyParameters(message_id=target, allow_sending_without_reply=True)
+        target = POSTS.get(reply_pid, {}).get(r["user_id"]) if reply_pid else None
+        if target:
+            rp = ReplyParameters(message_id=target, allow_sending_without_reply=True)
         try:
-            for mid in await deliver(message, r["user_id"], header, rp):
-                record_copy(post_id, r["user_id"], mid)
+            for mid in await deliver(message, r["user_id"], u, rp):
+                remember(pid, r["user_id"], mid)
             delivered += 1
         except TelegramForbiddenError:
-            run("UPDATE members SET active=0 WHERE user_id=?", r["user_id"])
+            run("UPDATE users SET active=0 WHERE user_id=?", r["user_id"])
         except TelegramBadRequest as e:
-            log.warning("relay to %s failed: %s", r["user_id"], e)
+            log.warning("relay failed: %s", e)
         await asyncio.sleep(0.04)
 
     if delivered == 0:
-        await message.answer("🦗 Nobody else is here yet — share the bot link with your friends!")
+        await message.answer(t(lang, "alone"))
 
 
 # ───────────────────────────── main ─────────────────────────────
 
 async def main():
-    await bot.set_my_commands([
-        BotCommand(command="help", description="How it works"),
-        BotCommand(command="who", description="All elves in disguise"),
-        BotCommand(command="me", description="Your current disguise"),
-        BotCommand(command="reroll", description="New random name"),
-        BotCommand(command="name", description="Pick your own silly name"),
-        BotCommand(command="avatar", description="New emoji avatar"),
-        BotCommand(command="realname", description="Set your real name for the game"),
-        BotCommand(command="guess", description="Continue Guess Who cards"),
-        BotCommand(command="leave", description="Leave the chat"),
-    ])
-    log.info("Secret Elves bot is running")
+    for code in (None, "ru", "hy"):
+        lang = code or "en"
+        await bot.set_my_commands([
+            BotCommand(command="menu", description=t(lang, "b_menu").lstrip("☰ ")),
+            BotCommand(command="help", description=t(lang, "b_help").lstrip("❓ ")),
+        ], language_code=code)
+        # the intro people see in an empty chat, before they tap Start
+        try:
+            await bot.set_my_description(t(lang, "desc", title=CHAT_TITLE)[:512], language_code=code)
+            await bot.set_my_short_description(t(lang, "short_desc")[:120], language_code=code)
+        except TelegramBadRequest as e:
+            log.warning("could not set bot description: %s", e)
+    log.info("Secret Elves bot is running (max %s members)", MAX_MEMBERS)
     await dp.start_polling(bot)
 
 
