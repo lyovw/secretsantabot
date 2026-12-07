@@ -6,21 +6,23 @@ language (Armenian / Russian / English), chooses a secret name (typed, or picked
 from fun ideas), an emoji avatar and a color. Every message they send is passed
 on to the other members under that name, so nobody knows who is who.
 
-Privacy by design:
+What is stored:
   • Message text, photos, etc. are never written to disk or to the logs.
-  • Who-sent-what is never stored. The small table used to thread replies lives
-    only in memory, holds message numbers (no content, no sender), keeps only
-    the most recent messages, and disappears whenever the bot restarts.
-  • The only thing saved on disk is the member list: Telegram user id, chosen
-    name, emoji, color and language — needed so the bot can deliver messages.
+  • The small table used to thread replies lives only in memory, holds message
+    numbers (no content), and disappears whenever the bot restarts.
+  • The member list (Telegram user id, secret name, emoji, color, language) is
+    saved in the database so the bot can deliver messages.
+  • identity_log.csv on the same volume records every secret-name choice and
+    change: UTC time, Telegram id, Telegram name and @username, old and new
+    secret name. Only the operator can read it; members never see it.
 
 The chat closes to newcomers once MAX_MEMBERS people (default 7) have joined.
-There is no admin: everyone is an equal member.
 
 Run:  BOT_TOKEN=123:abc python bot.py
 """
 
 import asyncio
+import csv
 import html
 import itertools
 import logging
@@ -29,6 +31,7 @@ import random
 import sqlite3
 import unicodedata
 from collections import OrderedDict
+from datetime import datetime, timezone
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
@@ -54,9 +57,11 @@ DB_PATH = os.environ.get("DB_PATH", "elves.db")
 CHAT_TITLE = os.environ.get("CHAT_TITLE", "Secret Elves")
 MAX_MEMBERS = int(os.environ.get("MAX_MEMBERS", "7"))
 NAME_MIN, NAME_MAX = 2, 24
+IDENTITY_LOG = os.environ.get(
+    "IDENTITY_LOG", os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "identity_log.csv"))
 REPLY_MEMORY = 3000          # how many recent messages can be replied to (in memory only)
 
-# Logs never contain message content, names or user ids — only start-up info and errors.
+# The console logs never contain message content, names or user ids — only start-up info and errors.
 logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("elves")
 log.setLevel(logging.INFO)
@@ -90,8 +95,7 @@ LANGS = {"hy": "🇦🇲 Հայերեն", "ru": "🇷🇺 Русский", "en":
 T = {
     "en": {
         "ask_name": "✍️ <b>Choose your secret name</b>\n\nThis is how everyone in the chat will see you. "
-                    "Type it below ({min}–{max} characters) or tap 💡 for ideas.\n\n"
-                    "⚠️ Choose carefully: after this you can change your name <b>only once</b>.",
+                    "Type it below ({min}–{max} characters) or tap 💡 for ideas.",
         "ideas": "💡 Tap a name you like — or just type your own:",
         "name_len": "The name must be {min}–{max} characters. Try again.",
         "name_taken": "Someone already has that name 😬 Try another one.",
@@ -104,57 +108,35 @@ T = {
                 "Everything you send me goes to the other members under your secret name. "
                 "Swipe a message to the left to reply to it.",
         "full": "😔 Sorry, all {max} seats are taken — the chat is full.",
-        "joined": "✨ New member: {plate} · {count}/{max}",
+        "joined": "✨ A new member joined the chat · {count}/{max}",
         "complete": "🎉 All {max} seats are filled — the chat is complete!",
         "menu": "🎄 <b>{title}</b>\n\nYou are {plate}\n👥 Members: {count}/{max}",
-        "members": "👥 <b>Members</b> · {count}/{max}\n\n{list}",
-        "you": "you",
         "help": "❓ <b>How it works</b>\n\n"
                 "• Everything you send me — text, photos, voice messages, stickers — goes to all "
                 "other members under your secret name.\n"
                 "• None of the members know who you are.\n"
                 "• Swipe a message to the left to reply; everyone sees the reply in the right place.\n"
-                "• Open ☰ Menu to see the members or change your name, avatar, color or language.",
+                "• Open ☰ Menu to change your name, avatar, color or language.",
         "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Welcome to {title}!</b>\n\n"
                  "{max} friends. {max} secret names. One cozy chat where nobody knows who's who. 🤫\n\n"
                  "🎭 Pick a fun secret name, an avatar and a color\n"
                  "💬 Chat, joke, send photos and voice messages — completely anonymously\n"
-                 "🔒 Nobody will know it's you\n\n"
+                 "🤫 Other members won't know it's you\n\n"
                  "Time to put on your disguise! 👇",
-        "privacy": "🔒 <b>Your privacy</b>\n\n"
-                   "• The bot runs fully automatically on a private server — there is no human in the "
-                   "middle and no admin.\n"
-                   "• Messages are passed on instantly and are never saved or read by anyone.\n"
-                   "• The bot never records who sent which message, so nobody — not even the person "
-                   "who set it up — can find out who wrote what.\n"
-                   "• The only thing remembered is the member list: secret name, avatar, color and language.\n"
-                   "• Like any Telegram chat, messages travel through Telegram's own servers.",
         "desc": "🎄 {title}\n\nAn anonymous chat for {max} friends. Pick a secret name, an avatar and a "
-                "color, then chat without anyone knowing who you are.\n\n"
-                "🔒 Fully automatic on a private server: no admin, no human in the middle, "
-                "messages are never saved.\n\nTap the button below to join 👇",
-        "short_desc": "🎄 Anonymous chat for {max} friends · secret names · no admin · nothing saved",
-        "b_privacy": "🔒 Privacy",
+                "color, then chat without the other members knowing who you are.\n\n"
+                "Tap the button below to join 👇",
+        "short_desc": "🎄 Anonymous chat for {max} friends · secret names · fun avatars",
         "rename": "✏️ Type your new name ({min}–{max} characters) or tap 💡 for ideas.\n\n"
-                  "⚠️ This is your <b>only</b> name change — after it, your name is final.",
+                  "🤫 Others won't be told that you changed it.",
         "new_avatar": "🎭 Pick your new avatar — tap one below or send me <b>any emoji</b>:",
         "not_emoji": "That doesn't look like an emoji 🤔 Send a single emoji or tap one of the buttons.",
-        "confirm_first": "You'll be known as <b>{name}</b>.\n\n"
-                         "⚠️ Later you can change your name <b>only once</b>. Continue?",
-        "confirm_rename": "Change your name to <b>{name}</b>?\n\n"
-                          "⚠️ This is your <b>only</b> name change — you won't be able to change it again.",
-        "name_final": "🔒 You've already used your one name change — your name is final.",
-        "b_yes_first": "✅ Yes, that's me",
-        "b_yes_rename": "✅ Yes, change it",
-        "b_other": "✏️ Choose another",
-        "b_name_final": "🔒 Name is final",
         "new_color": "🎨 Pick your new color:",
         "lang_pick": "🌐 Choose your language:",
         "finish_setup": "Please finish setting up first 👆",
         "alone": "🦗 You're the only one here so far — share the bot link with your friends!",
         "no_polls": "Polls can't be passed on anonymously, sorry!",
         "b_menu": "☰ Menu",
-        "b_members": "👥 Members",
         "b_help": "❓ How it works",
         "b_name": "✏️ Change name",
         "b_avatar": "🎭 Change avatar",
@@ -167,8 +149,7 @@ T = {
     },
     "ru": {
         "ask_name": "✍️ <b>Придумайте себе тайное имя</b>\n\nПод этим именем вас будут видеть все в чате. "
-                    "Напишите его ниже (от {min} до {max} символов) или нажмите 💡 за идеями.\n\n"
-                    "⚠️ Выбирайте внимательно: потом имя можно будет сменить <b>только один раз</b>.",
+                    "Напишите его ниже (от {min} до {max} символов) или нажмите 💡 за идеями.",
         "ideas": "💡 Нажмите на понравившееся имя — или напишите своё:",
         "name_len": "Имя должно быть от {min} до {max} символов. Попробуйте ещё раз.",
         "name_taken": "Это имя уже занято 😬 Попробуйте другое.",
@@ -181,58 +162,36 @@ T = {
                 "Всё, что вы мне отправите, получат остальные участники под вашим тайным именем. "
                 "Чтобы ответить на сообщение, смахните его влево.",
         "full": "😔 Извините, все {max} мест заняты — чат заполнен.",
-        "joined": "✨ Новый участник: {plate} · {count}/{max}",
+        "joined": "✨ В чате новый участник · {count}/{max}",
         "complete": "🎉 Все {max} мест заняты — чат в полном составе!",
         "menu": "🎄 <b>{title}</b>\n\nВы — {plate}\n👥 Участники: {count}/{max}",
-        "members": "👥 <b>Участники</b> · {count}/{max}\n\n{list}",
-        "you": "вы",
         "help": "❓ <b>Как это работает</b>\n\n"
                 "• Всё, что вы мне отправляете — текст, фото, голосовые, стикеры — получают все "
                 "остальные участники под вашим тайным именем.\n"
                 "• Никто из участников не знает, кто вы.\n"
                 "• Смахните сообщение влево, чтобы ответить; ответ у всех появится в нужном месте.\n"
-                "• В ☰ Меню можно посмотреть участников или сменить имя, аватар, цвет и язык.",
+                "• В ☰ Меню можно сменить имя, аватар, цвет и язык.",
         "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Добро пожаловать в {title}!</b>\n\n"
                  "{max} друзей. {max} тайных имён. Один уютный чат, где никто не знает, кто есть кто. 🤫\n\n"
                  "🎭 Выберите весёлое тайное имя, аватар и цвет\n"
                  "💬 Общайтесь, шутите, отправляйте фото и голосовые — полностью анонимно\n"
-                 "🔒 Никто не узнает, что это вы\n\n"
+                 "🤫 Другие участники не узнают, что это вы\n\n"
                  "Пора надевать маскировку! 👇",
-        "privacy": "🔒 <b>Ваша приватность</b>\n\n"
-                   "• Бот работает полностью автоматически на частном сервере — между вами нет "
-                   "людей-посредников и нет администратора.\n"
-                   "• Сообщения пересылаются мгновенно, нигде не сохраняются и никем не читаются.\n"
-                   "• Бот не записывает, кто какое сообщение отправил, поэтому никто — даже тот, "
-                   "кто его запустил, — не сможет узнать, кто что написал.\n"
-                   "• Бот помнит только список участников: тайное имя, аватар, цвет и язык.\n"
-                   "• Как и любой чат в Telegram, сообщения проходят через серверы Telegram.",
         "desc": "🎄 {title}\n\nАнонимный чат для {max} друзей. Выберите тайное имя, аватар и цвет — "
-                "и общайтесь так, чтобы никто не знал, кто вы.\n\n"
-                "🔒 Работает автоматически на частном сервере: без администратора и посредников, "
-                "сообщения не сохраняются.\n\nНажмите кнопку ниже, чтобы присоединиться 👇",
-        "short_desc": "🎄 Анонимный чат для {max} друзей · тайные имена · без админа · ничего не сохраняется",
-        "b_privacy": "🔒 Приватность",
+                "и общайтесь так, чтобы другие участники не знали, кто вы.\n\n"
+                "Нажмите кнопку ниже, чтобы присоединиться 👇",
+        "short_desc": "🎄 Анонимный чат для {max} друзей · тайные имена · весёлые аватары",
         "rename": "✏️ Напишите новое имя (от {min} до {max} символов) или нажмите 💡 за идеями.\n\n"
-                  "⚠️ Это ваша <b>единственная</b> смена имени — после неё имя станет окончательным.",
+                  "🤫 Остальным не сообщат, что вы сменили имя.",
         "new_avatar": "🎭 Выберите новый аватар — нажмите на вариант ниже или отправьте мне "
                       "<b>любой эмодзи</b>:",
         "not_emoji": "Это не похоже на эмодзи 🤔 Отправьте один эмодзи или нажмите на кнопку.",
-        "confirm_first": "Вас будут знать как <b>{name}</b>.\n\n"
-                         "⚠️ Позже имя можно будет сменить <b>только один раз</b>. Продолжить?",
-        "confirm_rename": "Сменить имя на <b>{name}</b>?\n\n"
-                          "⚠️ Это ваша <b>единственная</b> смена имени — больше изменить его будет нельзя.",
-        "name_final": "🔒 Вы уже использовали свою единственную смену имени — имя окончательное.",
-        "b_yes_first": "✅ Да, это я",
-        "b_yes_rename": "✅ Да, сменить",
-        "b_other": "✏️ Выбрать другое",
-        "b_name_final": "🔒 Имя окончательное",
         "new_color": "🎨 Выберите новый цвет:",
         "lang_pick": "🌐 Выберите язык:",
         "finish_setup": "Сначала завершите настройку 👆",
         "alone": "🦗 Пока здесь только вы — поделитесь ссылкой на бота с друзьями!",
         "no_polls": "Опросы нельзя переслать анонимно, извините!",
         "b_menu": "☰ Меню",
-        "b_members": "👥 Участники",
         "b_help": "❓ Как это работает",
         "b_name": "✏️ Сменить имя",
         "b_avatar": "🎭 Сменить аватар",
@@ -245,8 +204,7 @@ T = {
     },
     "hy": {
         "ask_name": "✍️ <b>Ընտրեք ձեր գաղտնի անունը</b>\n\nՉաթում բոլորը ձեզ կտեսնեն այս անունով։ "
-                    "Գրեք այն ներքևում ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։\n\n"
-                    "⚠️ Ընտրեք ուշադիր․ դրանից հետո անունը կարող եք փոխել <b>միայն մեկ անգամ</b>։",
+                    "Գրեք այն ներքևում ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։",
         "ideas": "💡 Սեղմեք ձեզ դուր եկած անունը կամ գրեք ձերը․",
         "name_len": "Անունը պետք է լինի {min}–{max} նիշ։ Փորձեք կրկին։",
         "name_taken": "Այդ անունն արդեն զբաղված է 😬 Փորձեք մեկ ուրիշը։",
@@ -259,68 +217,39 @@ T = {
                 "Այն ամենը, ինչ ուղարկեք ինձ, մյուս մասնակիցները կստանան ձեր գաղտնի անունով։ "
                 "Հաղորդագրությանը պատասխանելու համար սահեցրեք այն ձախ։",
         "full": "😔 Ներողություն, բոլոր {max} տեղերը զբաղված են․ չաթը լիքն է։",
-        "joined": "✨ Նոր մասնակից՝ {plate} · {count}/{max}",
+        "joined": "✨ Չաթին միացավ նոր մասնակից · {count}/{max}",
         "complete": "🎉 Բոլոր {max} տեղերը զբաղված են․ չաթը համալրված է։",
         "menu": "🎄 <b>{title}</b>\n\nԴուք՝ {plate}\n👥 Մասնակիցներ՝ {count}/{max}",
-        "members": "👥 <b>Մասնակիցներ</b> · {count}/{max}\n\n{list}",
-        "you": "դուք",
         "help": "❓ <b>Ինչպես է աշխատում</b>\n\n"
                 "• Այն ամենը, ինչ ուղարկում եք ինձ՝ տեքստ, լուսանկար, ձայնային հաղորդագրություն, "
                 "սթիքեր, մյուս բոլոր մասնակիցները ստանում են ձեր գաղտնի անունով։\n"
                 "• Մասնակիցներից ոչ ոք չգիտի, թե ով եք դուք։\n"
                 "• Պատասխանելու համար սահեցրեք հաղորդագրությունը ձախ․ բոլորը պատասխանը "
                 "կտեսնեն ճիշտ տեղում։\n"
-                "• ☰ Ընտրացանկում կարող եք տեսնել մասնակիցներին կամ փոխել ձեր անունը, "
-                "ավատարը, գույնը և լեզուն։",
+                "• ☰ Ընտրացանկում կարող եք փոխել ձեր անունը, ավատարը, գույնը և լեզուն։",
         "intro": "❄️ ✨ 🎄 ✨ ❄️\n\n<b>Բարի գալուստ {title}</b>\n\n"
                  "{max} ընկեր։ {max} գաղտնի անուն։ Մեկ հարմարավետ չաթ, որտեղ ոչ ոք չգիտի, "
                  "թե ով ով է։ 🤫\n\n"
                  "🎭 Ընտրեք զվարճալի գաղտնի անուն, ավատար և գույն\n"
                  "💬 Զրուցեք, կատակեք, ուղարկեք լուսանկարներ և ձայնային հաղորդագրություններ՝ "
                  "լիովին անանուն\n"
-                 "🔒 Ոչ ոք չի իմանա, որ դա դուք եք\n\n"
+                 "🤫 Մյուս մասնակիցները չեն իմանա, որ դա դուք եք\n\n"
                  "Ժամանակն է ծպտվելու 👇",
-        "privacy": "🔒 <b>Ձեր գաղտնիությունը</b>\n\n"
-                   "• Բոտն աշխատում է ամբողջովին ավտոմատ՝ մասնավոր սերվերի վրա․ մեջտեղում ոչ մի "
-                   "մարդ չկա, ադմին էլ չկա։\n"
-                   "• Հաղորդագրությունները փոխանցվում են անմիջապես, ոչ մի տեղ չեն պահպանվում, "
-                   "և ոչ ոք դրանք չի կարդում։\n"
-                   "• Բոտը չի գրանցում, թե ով որ հաղորդագրությունն է ուղարկել, ուստի ոչ ոք, "
-                   "նույնիսկ այն գործարկողը, չի կարող իմանալ, թե ով ինչ է գրել։\n"
-                   "• Բոտը հիշում է միայն մասնակիցների ցանկը՝ գաղտնի անուն, ավատար, գույն և լեզու։\n"
-                   "• Ինչպես Telegram-ի ցանկացած չաթում, հաղորդագրություններն անցնում են "
-                   "Telegram-ի սերվերներով։",
         "desc": "🎄 {title}\n\nԱնանուն չաթ {max} ընկերների համար։ Ընտրեք գաղտնի անուն, ավատար և "
-                "գույն ու զրուցեք՝ առանց որևէ մեկի իմանալու, թե ով եք։\n\n"
-                "🔒 Աշխատում է ավտոմատ՝ մասնավոր սերվերի վրա․ առանց ադմինի, առանց միջնորդի, "
-                "հաղորդագրությունները չեն պահպանվում։\n\nՍեղմեք ներքևի կոճակը՝ միանալու համար 👇",
-        "short_desc": "🎄 Անանուն չաթ {max} ընկերների համար · գաղտնի անուններ · առանց ադմինի · "
-                      "ոչինչ չի պահպանվում",
-        "b_privacy": "🔒 Գաղտնիություն",
+                "գույն ու զրուցեք՝ առանց մյուս մասնակիցների իմանալու, թե ով եք։\n\n"
+                "Սեղմեք ներքևի կոճակը՝ միանալու համար 👇",
+        "short_desc": "🎄 Անանուն չաթ {max} ընկերների համար · գաղտնի անուններ · զվարճալի ավատարներ",
         "rename": "✏️ Գրեք ձեր նոր անունը ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։\n\n"
-                  "⚠️ Սա անունը փոխելու ձեր <b>միակ</b> հնարավորությունն է․ դրանից հետո անունը "
-                  "վերջնական կլինի։",
+                  "🤫 Մյուսներին չի հայտնվի, որ դուք փոխել եք անունը։",
         "new_avatar": "🎭 Ընտրեք ձեր նոր ավատարը․ սեղմեք տարբերակներից մեկը կամ ուղարկեք ինձ "
                       "<b>ցանկացած էմոջի</b>․",
         "not_emoji": "Սա էմոջի չի թվում 🤔 Ուղարկեք մեկ էմոջի կամ սեղմեք կոճակներից մեկը։",
-        "confirm_first": "Ձեզ կճանաչեն որպես <b>{name}</b>։\n\n"
-                         "⚠️ Հետագայում անունը կարող եք փոխել <b>միայն մեկ անգամ</b>։ Շարունակե՞լ։",
-        "confirm_rename": "Ձեր նոր անունը կլինի <b>{name}</b>։ Փոխե՞լ։\n\n"
-                          "⚠️ Սա անունը փոխելու ձեր <b>միակ</b> հնարավորությունն է․ այլևս չեք "
-                          "կարողանա այն փոխել։",
-        "name_final": "🔒 Դուք արդեն օգտագործել եք անունը փոխելու ձեր միակ հնարավորությունը․ "
-                      "անունը վերջնական է։",
-        "b_yes_first": "✅ Այո, սա ես եմ",
-        "b_yes_rename": "✅ Այո, փոխել",
-        "b_other": "✏️ Ընտրել ուրիշը",
-        "b_name_final": "🔒 Անունը վերջնական է",
         "new_color": "🎨 Ընտրեք ձեր նոր գույնը․",
         "lang_pick": "🌐 Ընտրեք լեզուն․",
         "finish_setup": "Նախ ավարտեք կարգավորումը 👆",
         "alone": "🦗 Առայժմ այստեղ միայն դուք եք․ կիսվեք բոտի հղումով ընկերների հետ։",
         "no_polls": "Ներողություն, հարցումները հնարավոր չէ անանուն փոխանցել։",
         "b_menu": "☰ Ընտրացանկ",
-        "b_members": "👥 Մասնակիցներ",
         "b_help": "❓ Ինչպես է աշխատում",
         "b_name": "✏️ Փոխել անունը",
         "b_avatar": "🎭 Փոխել ավատարը",
@@ -367,7 +296,7 @@ CREATE TABLE IF NOT EXISTS users (
     color    TEXT,
     awaiting TEXT,                           -- 'rename' / 'avatar' while choosing a new one
     pending_name TEXT,                       -- name waiting for confirmation
-    renames  INTEGER NOT NULL DEFAULT 0,     -- name changes used (max 1)
+    renames  INTEGER NOT NULL DEFAULT 0,     -- unused (kept for older databases)
     active   INTEGER NOT NULL DEFAULT 1,
     seat     INTEGER
 );
@@ -518,12 +447,10 @@ def kb(rows):
 
 def menu_kb(u):
     lang = u["lang"]
-    name_btn = t(lang, "b_name_final") if u["renames"] >= 1 else t(lang, "b_name")
     return kb([
-        [(t(lang, "b_members"), "m:members"), (t(lang, "b_help"), "m:help")],
-        [(name_btn, "m:name"), (t(lang, "b_avatar"), "m:avatar")],
+        [(t(lang, "b_name"), "m:name"), (t(lang, "b_avatar"), "m:avatar")],
         [(t(lang, "b_color"), "m:color"), (t(lang, "b_lang"), "m:lang")],
-        [(t(lang, "b_privacy"), "m:privacy")],
+        [(t(lang, "b_help"), "m:help")],
     ])
 
 
@@ -665,7 +592,6 @@ async def on_lang(cb: CallbackQuery):
     run("UPDATE users SET stage='name' WHERE user_id=?", uid)
     await safe_edit(cb, f"✅ {LANGS[lang]}")
     await cb.message.answer(t(lang, "intro", title=esc(CHAT_TITLE)))
-    await cb.message.answer(t(lang, "privacy"))
     await cb.message.answer(name_rules(lang, "ask_name"), reply_markup=name_prompt_kb(lang))
 
 
@@ -683,55 +609,43 @@ def check_name(raw, u):
     return name, None
 
 
-def confirm_view(u, name):
-    """Warning + confirm buttons shown before a name is saved."""
-    lang = u["lang"]
-    first = u["stage"] == "name"
-    text = t(lang, "confirm_first" if first else "confirm_rename", name=esc(name))
-    markup = kb([
-        [(t(lang, "b_yes_first" if first else "b_yes_rename"), "nm:yes")],
-        [(t(lang, "b_other"), "nm:no")],
-    ])
-    return text, markup
+def log_identity(tg_user, event, old_name, new_name):
+    """Append one line to the private identity log on the volume (never shown to members)."""
+    try:
+        new_file = not os.path.exists(IDENTITY_LOG)
+        with open(IDENTITY_LOG, "a", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            if new_file:
+                w.writerow(["time_utc", "event", "telegram_id", "telegram_name",
+                            "telegram_username", "old_secret_name", "new_secret_name"])
+            w.writerow([
+                datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                event,
+                tg_user.id,
+                getattr(tg_user, "full_name", "") or "",
+                f"@{tg_user.username}" if getattr(tg_user, "username", None) else "",
+                old_name or "",
+                new_name,
+            ])
+    except OSError as e:
+        log.warning("could not write identity log: %s", e)
+
+
+async def save_name(message: Message, u, name, tg_user):
+    """Save a valid name. Renames are unlimited and nobody else is told about them."""
+    uid, lang = u["user_id"], u["lang"]
+    log_identity(tg_user, "chose name" if u["stage"] == "name" else "renamed", u["name"], name)
+    if u["stage"] == "name":
+        run("UPDATE users SET name=?, pending_name=NULL, stage='emoji' WHERE user_id=?", name, uid)
+        await message.answer(t(lang, "ask_emoji", name=esc(name)), reply_markup=emoji_kb(uid))
+    else:
+        run("UPDATE users SET name=?, pending_name=NULL, awaiting=NULL WHERE user_id=?", name, uid)
+        new = user(uid)
+        await message.answer(menu_text(new), reply_markup=menu_kb(new))
 
 
 def choosing_name(u) -> bool:
-    return bool(u) and (u["stage"] == "name" or (
-        u["stage"] == "done" and u["awaiting"] == "rename" and u["renames"] < 1))
-
-
-@dp.callback_query(F.data.startswith("nm:"))
-async def on_name_confirm(cb: CallbackQuery):
-    uid = cb.from_user.id
-    u = user(uid)
-    if not choosing_name(u) or not u["pending_name"]:
-        return await cb.answer()
-    lang, name = u["lang"], u["pending_name"]
-    first = u["stage"] == "name"
-
-    if cb.data == "nm:no":
-        run("UPDATE users SET pending_name=NULL WHERE user_id=?", uid)
-        await cb.answer()
-        return await safe_edit(cb, name_rules(lang, "ask_name" if first else "rename"),
-                               name_prompt_kb(lang, cancel=not first))
-
-    if name_taken(name, uid):                  # someone grabbed it meanwhile
-        run("UPDATE users SET pending_name=NULL WHERE user_id=?", uid)
-        await cb.answer(t(lang, "name_taken"), show_alert=True)
-        return await safe_edit(cb, name_rules(lang, "ask_name" if first else "rename"),
-                               name_prompt_kb(lang, cancel=not first))
-
-    await cb.answer("✅")
-    if first:
-        run("UPDATE users SET name=?, pending_name=NULL, stage='emoji' WHERE user_id=?", name, uid)
-        await safe_edit(cb, f"✅ <b>{esc(name)}</b>")
-        await cb.message.answer(t(lang, "ask_emoji", name=esc(name)), reply_markup=emoji_kb(uid))
-    else:
-        run("UPDATE users SET name=?, pending_name=NULL, awaiting=NULL, renames=renames+1 "
-            "WHERE user_id=?", name, uid)
-        new = user(uid)
-        await safe_edit(cb, menu_text(new), menu_kb(new))
-        await notify_change(u, new)
+    return bool(u) and (u["stage"] == "name" or (u["stage"] == "done" and u["awaiting"] == "rename"))
 
 
 @dp.callback_query(F.data == "ideas")
@@ -760,8 +674,8 @@ async def on_idea(cb: CallbackQuery):
         return await safe_edit(cb, t(u["lang"], "ideas"),
                                ideas_kb(u["user_id"], u["lang"], cancel=u["stage"] == "done"))
     await cb.answer(name)
-    run("UPDATE users SET pending_name=? WHERE user_id=?", name, u["user_id"])
-    await safe_edit(cb, *confirm_view(u, name))
+    await safe_edit(cb, f"✅ <b>{esc(name)}</b>")
+    await save_name(cb.message, u, name, cb.from_user)
 
 
 async def pick_from_grid(cb: CallbackQuery, items, column, kb_fn, taken_key):
@@ -827,7 +741,7 @@ async def on_color(cb: CallbackQuery):
     await safe_edit(cb, f"✅ {color}")
     await cb.message.answer(t(lang, "done", plate=plate(u)), reply_markup=menu_button(lang))
     await cb.message.answer(menu_text(u), reply_markup=menu_kb(u))
-    await notify("joined", exclude=uid, plate=plate(u), count=count)
+    await notify("joined", exclude=uid, count=count)
     if count >= MAX_MEMBERS:
         await notify("complete")
 
@@ -873,28 +787,15 @@ async def on_menu(cb: CallbackQuery):
     if not u or u["stage"] != "done":
         return await cb.answer()
     lang, action = u["lang"], cb.data[2:]
-    if not (action == "name" and u["renames"] >= 1):
-        await cb.answer()
+    await cb.answer()
     if action not in ("name", "avatar"):
         run("UPDATE users SET awaiting=NULL, pending_name=NULL WHERE user_id=?", uid)
 
     if action == "back":
         await safe_edit(cb, menu_text(u), menu_kb(u))
-    elif action == "members":
-        lines = []
-        for m in members():
-            me = f"  · <i>{t(lang, 'you')}</i>" if m["user_id"] == uid else ""
-            lines.append(f"{plate(m)}{me}")
-        lines += ["▫️ …"] * (MAX_MEMBERS - len(lines))
-        await safe_edit(cb, t(lang, "members", count=seats_taken(), list="\n".join(lines)),
-                        back_kb(lang))
     elif action == "help":
         await safe_edit(cb, t(lang, "help"), back_kb(lang))
-    elif action == "privacy":
-        await safe_edit(cb, t(lang, "privacy"), back_kb(lang))
     elif action == "name":
-        if u["renames"] >= 1:
-            return await cb.answer(t(lang, "name_final"), show_alert=True)
         run("UPDATE users SET awaiting='rename', pending_name=NULL WHERE user_id=?", uid)
         await safe_edit(cb, name_rules(lang, "rename"), name_prompt_kb(lang, cancel=True))
     elif action == "avatar":
@@ -966,9 +867,7 @@ async def on_message(message: Message):
         name, error = check_name(message.text, u)
         if error:
             return await message.answer(error, reply_markup=name_prompt_kb(lang, cancel=u["stage"] == "done"))
-        run("UPDATE users SET pending_name=? WHERE user_id=?", name, uid)
-        text, markup = confirm_view(u, name)
-        return await message.answer(text, reply_markup=markup)
+        return await save_name(message, u, name, message.from_user)
 
     # ── a normal message: pass it on ──
     if not u["active"]:
