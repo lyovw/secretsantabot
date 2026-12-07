@@ -27,6 +27,7 @@ import logging
 import os
 import random
 import sqlite3
+import unicodedata
 from collections import OrderedDict
 
 from aiogram import Bot, Dispatcher, F
@@ -89,11 +90,13 @@ LANGS = {"hy": "🇦🇲 Հայերեն", "ru": "🇷🇺 Русский", "en":
 T = {
     "en": {
         "ask_name": "✍️ <b>Choose your secret name</b>\n\nThis is how everyone in the chat will see you. "
-                    "Type it below ({min}–{max} characters) or tap 💡 for ideas.",
+                    "Type it below ({min}–{max} characters) or tap 💡 for ideas.\n\n"
+                    "⚠️ Choose carefully: after this you can change your name <b>only once</b>.",
         "ideas": "💡 Tap a name you like — or just type your own:",
         "name_len": "The name must be {min}–{max} characters. Try again.",
         "name_taken": "Someone already has that name 😬 Try another one.",
-        "ask_emoji": "Nice to meet you, <b>{name}</b>! 🎉\n\nNow pick your avatar:",
+        "ask_emoji": "Nice to meet you, <b>{name}</b>! 🎉\n\nNow pick your avatar — tap one below "
+                     "or send me <b>any emoji</b>:",
         "emoji_taken": "That avatar was just taken — pick another one.",
         "ask_color": "🎨 <b>Last step</b> — pick your color:",
         "color_taken": "That color was just taken — pick another one.",
@@ -132,8 +135,19 @@ T = {
                 "messages are never saved.\n\nTap the button below to join 👇",
         "short_desc": "🎄 Anonymous chat for {max} friends · secret names · no admin · nothing saved",
         "b_privacy": "🔒 Privacy",
-        "rename": "✏️ Type your new name ({min}–{max} characters) or tap 💡 for ideas:",
-        "new_avatar": "🎭 Pick your new avatar:",
+        "rename": "✏️ Type your new name ({min}–{max} characters) or tap 💡 for ideas.\n\n"
+                  "⚠️ This is your <b>only</b> name change — after it, your name is final.",
+        "new_avatar": "🎭 Pick your new avatar — tap one below or send me <b>any emoji</b>:",
+        "not_emoji": "That doesn't look like an emoji 🤔 Send a single emoji or tap one of the buttons.",
+        "confirm_first": "You'll be known as <b>{name}</b>.\n\n"
+                         "⚠️ Later you can change your name <b>only once</b>. Continue?",
+        "confirm_rename": "Change your name to <b>{name}</b>?\n\n"
+                          "⚠️ This is your <b>only</b> name change — you won't be able to change it again.",
+        "name_final": "🔒 You've already used your one name change — your name is final.",
+        "b_yes_first": "✅ Yes, that's me",
+        "b_yes_rename": "✅ Yes, change it",
+        "b_other": "✏️ Choose another",
+        "b_name_final": "🔒 Name is final",
         "new_color": "🎨 Pick your new color:",
         "lang_pick": "🌐 Choose your language:",
         "finish_setup": "Please finish setting up first 👆",
@@ -153,11 +167,13 @@ T = {
     },
     "ru": {
         "ask_name": "✍️ <b>Придумайте себе тайное имя</b>\n\nПод этим именем вас будут видеть все в чате. "
-                    "Напишите его ниже (от {min} до {max} символов) или нажмите 💡 за идеями.",
+                    "Напишите его ниже (от {min} до {max} символов) или нажмите 💡 за идеями.\n\n"
+                    "⚠️ Выбирайте внимательно: потом имя можно будет сменить <b>только один раз</b>.",
         "ideas": "💡 Нажмите на понравившееся имя — или напишите своё:",
         "name_len": "Имя должно быть от {min} до {max} символов. Попробуйте ещё раз.",
         "name_taken": "Это имя уже занято 😬 Попробуйте другое.",
-        "ask_emoji": "Приятно познакомиться, <b>{name}</b>! 🎉\n\nТеперь выберите аватар:",
+        "ask_emoji": "Приятно познакомиться, <b>{name}</b>! 🎉\n\nТеперь выберите аватар — нажмите "
+                     "на вариант ниже или отправьте мне <b>любой эмодзи</b>:",
         "emoji_taken": "Этот аватар только что заняли — выберите другой.",
         "ask_color": "🎨 <b>Последний шаг</b> — выберите свой цвет:",
         "color_taken": "Этот цвет только что заняли — выберите другой.",
@@ -196,8 +212,20 @@ T = {
                 "сообщения не сохраняются.\n\nНажмите кнопку ниже, чтобы присоединиться 👇",
         "short_desc": "🎄 Анонимный чат для {max} друзей · тайные имена · без админа · ничего не сохраняется",
         "b_privacy": "🔒 Приватность",
-        "rename": "✏️ Напишите новое имя (от {min} до {max} символов) или нажмите 💡 за идеями:",
-        "new_avatar": "🎭 Выберите новый аватар:",
+        "rename": "✏️ Напишите новое имя (от {min} до {max} символов) или нажмите 💡 за идеями.\n\n"
+                  "⚠️ Это ваша <b>единственная</b> смена имени — после неё имя станет окончательным.",
+        "new_avatar": "🎭 Выберите новый аватар — нажмите на вариант ниже или отправьте мне "
+                      "<b>любой эмодзи</b>:",
+        "not_emoji": "Это не похоже на эмодзи 🤔 Отправьте один эмодзи или нажмите на кнопку.",
+        "confirm_first": "Вас будут знать как <b>{name}</b>.\n\n"
+                         "⚠️ Позже имя можно будет сменить <b>только один раз</b>. Продолжить?",
+        "confirm_rename": "Сменить имя на <b>{name}</b>?\n\n"
+                          "⚠️ Это ваша <b>единственная</b> смена имени — больше изменить его будет нельзя.",
+        "name_final": "🔒 Вы уже использовали свою единственную смену имени — имя окончательное.",
+        "b_yes_first": "✅ Да, это я",
+        "b_yes_rename": "✅ Да, сменить",
+        "b_other": "✏️ Выбрать другое",
+        "b_name_final": "🔒 Имя окончательное",
         "new_color": "🎨 Выберите новый цвет:",
         "lang_pick": "🌐 Выберите язык:",
         "finish_setup": "Сначала завершите настройку 👆",
@@ -217,11 +245,13 @@ T = {
     },
     "hy": {
         "ask_name": "✍️ <b>Ընտրեք ձեր գաղտնի անունը</b>\n\nՉաթում բոլորը ձեզ կտեսնեն այս անունով։ "
-                    "Գրեք այն ներքևում ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։",
+                    "Գրեք այն ներքևում ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։\n\n"
+                    "⚠️ Ընտրեք ուշադիր․ դրանից հետո անունը կարող եք փոխել <b>միայն մեկ անգամ</b>։",
         "ideas": "💡 Սեղմեք ձեզ դուր եկած անունը կամ գրեք ձերը․",
         "name_len": "Անունը պետք է լինի {min}–{max} նիշ։ Փորձեք կրկին։",
         "name_taken": "Այդ անունն արդեն զբաղված է 😬 Փորձեք մեկ ուրիշը։",
-        "ask_emoji": "Ուրախ եմ ծանոթանալ, <b>{name}</b> 🎉\n\nՀիմա ընտրեք ձեր ավատարը․",
+        "ask_emoji": "Ուրախ եմ ծանոթանալ, <b>{name}</b> 🎉\n\nՀիմա ընտրեք ձեր ավատարը․ սեղմեք "
+                     "ներքևի տարբերակներից մեկը կամ ուղարկեք ինձ <b>ցանկացած էմոջի</b>․",
         "emoji_taken": "Այդ ավատարն արդեն զբաղված է․ ընտրեք մեկ ուրիշը։",
         "ask_color": "🎨 <b>Վերջին քայլը</b>՝ ընտրեք ձեր գույնը․",
         "color_taken": "Այդ գույնն արդեն զբաղված է․ ընտրեք մեկ ուրիշը։",
@@ -267,8 +297,23 @@ T = {
         "short_desc": "🎄 Անանուն չաթ {max} ընկերների համար · գաղտնի անուններ · առանց ադմինի · "
                       "ոչինչ չի պահպանվում",
         "b_privacy": "🔒 Գաղտնիություն",
-        "rename": "✏️ Գրեք ձեր նոր անունը ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար․",
-        "new_avatar": "🎭 Ընտրեք ձեր նոր ավատարը․",
+        "rename": "✏️ Գրեք ձեր նոր անունը ({min}–{max} նիշ) կամ սեղմեք 💡՝ գաղափարների համար։\n\n"
+                  "⚠️ Սա անունը փոխելու ձեր <b>միակ</b> հնարավորությունն է․ դրանից հետո անունը "
+                  "վերջնական կլինի։",
+        "new_avatar": "🎭 Ընտրեք ձեր նոր ավատարը․ սեղմեք տարբերակներից մեկը կամ ուղարկեք ինձ "
+                      "<b>ցանկացած էմոջի</b>․",
+        "not_emoji": "Սա էմոջի չի թվում 🤔 Ուղարկեք մեկ էմոջի կամ սեղմեք կոճակներից մեկը։",
+        "confirm_first": "Ձեզ կճանաչեն որպես <b>{name}</b>։\n\n"
+                         "⚠️ Հետագայում անունը կարող եք փոխել <b>միայն մեկ անգամ</b>։ Շարունակե՞լ։",
+        "confirm_rename": "Ձեր նոր անունը կլինի <b>{name}</b>։ Փոխե՞լ։\n\n"
+                          "⚠️ Սա անունը փոխելու ձեր <b>միակ</b> հնարավորությունն է․ այլևս չեք "
+                          "կարողանա այն փոխել։",
+        "name_final": "🔒 Դուք արդեն օգտագործել եք անունը փոխելու ձեր միակ հնարավորությունը․ "
+                      "անունը վերջնական է։",
+        "b_yes_first": "✅ Այո, սա ես եմ",
+        "b_yes_rename": "✅ Այո, փոխել",
+        "b_other": "✏️ Ընտրել ուրիշը",
+        "b_name_final": "🔒 Անունը վերջնական է",
         "new_color": "🎨 Ընտրեք ձեր նոր գույնը․",
         "lang_pick": "🌐 Ընտրեք լեզուն․",
         "finish_setup": "Նախ ավարտեք կարգավորումը 👆",
@@ -320,7 +365,9 @@ CREATE TABLE IF NOT EXISTS users (
     name     TEXT UNIQUE,
     emoji    TEXT,
     color    TEXT,
-    awaiting TEXT,                           -- 'rename' while typing a new name
+    awaiting TEXT,                           -- 'rename' / 'avatar' while choosing a new one
+    pending_name TEXT,                       -- name waiting for confirmation
+    renames  INTEGER NOT NULL DEFAULT 0,     -- name changes used (max 1)
     active   INTEGER NOT NULL DEFAULT 1,
     seat     INTEGER
 );
@@ -330,6 +377,10 @@ CREATE TABLE IF NOT EXISTS users (
 _cols = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
 if "color" not in _cols:
     db.execute("ALTER TABLE users ADD COLUMN color TEXT")
+if "pending_name" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN pending_name TEXT")
+if "renames" not in _cols:
+    db.execute("ALTER TABLE users ADD COLUMN renames INTEGER NOT NULL DEFAULT 0")
 if "seat" not in _cols:
     db.execute("ALTER TABLE users ADD COLUMN seat INTEGER")
     if "joined_at" in _cols:
@@ -418,6 +469,26 @@ def remember(pid, chat_id, msg_id):
 esc = html.escape
 
 
+def as_emoji(text):
+    """Return the text if it is a single emoji (flags, skin tones, ZWJ families included), else None."""
+    s = (text or "").strip()
+    if not s or len(s) > 10:
+        return None
+    keycap = "\u20e3" in s
+    has_symbol = False
+    for ch in s:
+        cat = unicodedata.category(ch)
+        if cat == "So" or 0x1F1E6 <= ord(ch) <= 0x1F1FF:
+            has_symbol = True
+        elif cat in ("Sk", "Cf", "Mn", "Me"):
+            continue
+        elif keycap and ch in "0123456789#*":
+            has_symbol = True
+        else:
+            return None
+    return s if has_symbol else None
+
+
 def plate(u) -> str:
     """Name tag, e.g.  💜 🦊 Disco Pickle 💜"""
     core = f"{u['emoji']} <b>{esc(u['name'])}</b>"
@@ -445,10 +516,12 @@ def kb(rows):
     ])
 
 
-def menu_kb(lang):
+def menu_kb(u):
+    lang = u["lang"]
+    name_btn = t(lang, "b_name_final") if u["renames"] >= 1 else t(lang, "b_name")
     return kb([
         [(t(lang, "b_members"), "m:members"), (t(lang, "b_help"), "m:help")],
-        [(t(lang, "b_name"), "m:name"), (t(lang, "b_avatar"), "m:avatar")],
+        [(name_btn, "m:name"), (t(lang, "b_avatar"), "m:avatar")],
         [(t(lang, "b_color"), "m:color"), (t(lang, "b_lang"), "m:lang")],
         [(t(lang, "b_privacy"), "m:privacy")],
     ])
@@ -557,7 +630,7 @@ async def cmd_start(message: Message):
     if u and u["stage"] == "done":
         run("UPDATE users SET active=1, awaiting=NULL WHERE user_id=?", uid)
         await message.answer(t(u["lang"], "b_menu"), reply_markup=menu_button(u["lang"]))
-        await message.answer(menu_text(u), reply_markup=menu_kb(u["lang"]))
+        await message.answer(menu_text(u), reply_markup=menu_kb(u))
         return
 
     if seats_taken() >= MAX_MEMBERS:
@@ -582,7 +655,8 @@ async def on_lang(cb: CallbackQuery):
     await cb.answer(LANGS[lang])
 
     if u["stage"] == "done":                   # changing language from the menu
-        await safe_edit(cb, menu_text(user(uid)), menu_kb(lang))
+        nu = user(uid)
+        await safe_edit(cb, menu_text(nu), menu_kb(nu))
         await cb.message.answer("✅ " + LANGS[lang], reply_markup=menu_button(lang))
         return
 
@@ -609,21 +683,55 @@ def check_name(raw, u):
     return name, None
 
 
-async def apply_name(message: Message, u, name):
-    """Save a valid name, during setup or when renaming from the menu."""
-    uid, lang = u["user_id"], u["lang"]
-    if u["stage"] == "name":
-        run("UPDATE users SET name=?, stage='emoji' WHERE user_id=?", name, uid)
-        await message.answer(t(lang, "ask_emoji", name=esc(name)), reply_markup=emoji_kb(uid))
-    else:
-        run("UPDATE users SET name=?, awaiting=NULL WHERE user_id=?", name, uid)
-        new = user(uid)
-        await message.answer(menu_text(new), reply_markup=menu_kb(lang))
-        await notify_change(u, new)
+def confirm_view(u, name):
+    """Warning + confirm buttons shown before a name is saved."""
+    lang = u["lang"]
+    first = u["stage"] == "name"
+    text = t(lang, "confirm_first" if first else "confirm_rename", name=esc(name))
+    markup = kb([
+        [(t(lang, "b_yes_first" if first else "b_yes_rename"), "nm:yes")],
+        [(t(lang, "b_other"), "nm:no")],
+    ])
+    return text, markup
 
 
 def choosing_name(u) -> bool:
-    return bool(u) and (u["stage"] == "name" or (u["stage"] == "done" and u["awaiting"] == "rename"))
+    return bool(u) and (u["stage"] == "name" or (
+        u["stage"] == "done" and u["awaiting"] == "rename" and u["renames"] < 1))
+
+
+@dp.callback_query(F.data.startswith("nm:"))
+async def on_name_confirm(cb: CallbackQuery):
+    uid = cb.from_user.id
+    u = user(uid)
+    if not choosing_name(u) or not u["pending_name"]:
+        return await cb.answer()
+    lang, name = u["lang"], u["pending_name"]
+    first = u["stage"] == "name"
+
+    if cb.data == "nm:no":
+        run("UPDATE users SET pending_name=NULL WHERE user_id=?", uid)
+        await cb.answer()
+        return await safe_edit(cb, name_rules(lang, "ask_name" if first else "rename"),
+                               name_prompt_kb(lang, cancel=not first))
+
+    if name_taken(name, uid):                  # someone grabbed it meanwhile
+        run("UPDATE users SET pending_name=NULL WHERE user_id=?", uid)
+        await cb.answer(t(lang, "name_taken"), show_alert=True)
+        return await safe_edit(cb, name_rules(lang, "ask_name" if first else "rename"),
+                               name_prompt_kb(lang, cancel=not first))
+
+    await cb.answer("✅")
+    if first:
+        run("UPDATE users SET name=?, pending_name=NULL, stage='emoji' WHERE user_id=?", name, uid)
+        await safe_edit(cb, f"✅ <b>{esc(name)}</b>")
+        await cb.message.answer(t(lang, "ask_emoji", name=esc(name)), reply_markup=emoji_kb(uid))
+    else:
+        run("UPDATE users SET name=?, pending_name=NULL, awaiting=NULL, renames=renames+1 "
+            "WHERE user_id=?", name, uid)
+        new = user(uid)
+        await safe_edit(cb, menu_text(new), menu_kb(new))
+        await notify_change(u, new)
 
 
 @dp.callback_query(F.data == "ideas")
@@ -652,8 +760,8 @@ async def on_idea(cb: CallbackQuery):
         return await safe_edit(cb, t(u["lang"], "ideas"),
                                ideas_kb(u["user_id"], u["lang"], cancel=u["stage"] == "done"))
     await cb.answer(name)
-    await safe_edit(cb, f"✅ <b>{esc(name)}</b>")
-    await apply_name(cb.message, u, name)
+    run("UPDATE users SET pending_name=? WHERE user_id=?", name, u["user_id"])
+    await safe_edit(cb, *confirm_view(u, name))
 
 
 async def pick_from_grid(cb: CallbackQuery, items, column, kb_fn, taken_key):
@@ -686,10 +794,10 @@ async def on_emoji(cb: CallbackQuery):
     if not u or u["stage"] not in ("emoji", "done"):
         return
     uid, lang = u["user_id"], u["lang"]
-    run("UPDATE users SET emoji=? WHERE user_id=?", emoji, uid)
+    run("UPDATE users SET emoji=?, awaiting=NULL WHERE user_id=?", emoji, uid)
     if u["stage"] == "done":                   # changing avatar from the menu
         new = user(uid)
-        await safe_edit(cb, menu_text(new), menu_kb(lang))
+        await safe_edit(cb, menu_text(new), menu_kb(new))
         return await notify_change(u, new)
     run("UPDATE users SET stage='color' WHERE user_id=?", uid)
     await safe_edit(cb, f"✅ {emoji}")
@@ -706,7 +814,7 @@ async def on_color(cb: CallbackQuery):
     if u["stage"] == "done":                   # changing color from the menu
         run("UPDATE users SET color=? WHERE user_id=?", color, uid)
         new = user(uid)
-        await safe_edit(cb, menu_text(new), menu_kb(lang))
+        await safe_edit(cb, menu_text(new), menu_kb(new))
         return await notify_change(u, new)
 
     # finishing setup — check the seat limit one last time
@@ -718,10 +826,31 @@ async def on_color(cb: CallbackQuery):
     count = seats_taken()
     await safe_edit(cb, f"✅ {color}")
     await cb.message.answer(t(lang, "done", plate=plate(u)), reply_markup=menu_button(lang))
-    await cb.message.answer(menu_text(u), reply_markup=menu_kb(lang))
+    await cb.message.answer(menu_text(u), reply_markup=menu_kb(u))
     await notify("joined", exclude=uid, plate=plate(u), count=count)
     if count >= MAX_MEMBERS:
         await notify("complete")
+
+
+async def typed_emoji(message: Message, u):
+    """Someone sent an emoji as text to use as their avatar."""
+    uid, lang = u["user_id"], u["lang"]
+    in_menu = u["stage"] == "done"
+    emoji = as_emoji(message.text)
+    if not emoji:
+        return await message.answer(t(lang, "not_emoji"),
+                                    reply_markup=emoji_kb(uid, lang, cancel=in_menu))
+    if emoji in taken("emoji", uid):
+        return await message.answer(t(lang, "emoji_taken"),
+                                    reply_markup=emoji_kb(uid, lang, cancel=in_menu))
+    if in_menu:
+        run("UPDATE users SET emoji=?, awaiting=NULL WHERE user_id=?", emoji, uid)
+        new = user(uid)
+        await message.answer(menu_text(new), reply_markup=menu_kb(new))
+        return await notify_change(u, new)
+    run("UPDATE users SET emoji=?, stage='color' WHERE user_id=?", emoji, uid)
+    await message.answer(f"✅ {emoji}")
+    await message.answer(t(lang, "ask_color"), reply_markup=color_kb(uid))
 
 
 # ───────────────────────────── menu ─────────────────────────────
@@ -734,7 +863,7 @@ async def cmd_menu(message: Message):
     run("UPDATE users SET awaiting=NULL WHERE user_id=?", u["user_id"])
     if message.text.startswith("/help"):
         return await message.answer(t(u["lang"], "help"), reply_markup=back_kb(u["lang"]))
-    await message.answer(menu_text(u), reply_markup=menu_kb(u["lang"]))
+    await message.answer(menu_text(u), reply_markup=menu_kb(u))
 
 
 @dp.callback_query(F.data.startswith("m:"))
@@ -744,12 +873,13 @@ async def on_menu(cb: CallbackQuery):
     if not u or u["stage"] != "done":
         return await cb.answer()
     lang, action = u["lang"], cb.data[2:]
-    await cb.answer()
-    if action != "name":
-        run("UPDATE users SET awaiting=NULL WHERE user_id=?", uid)
+    if not (action == "name" and u["renames"] >= 1):
+        await cb.answer()
+    if action not in ("name", "avatar"):
+        run("UPDATE users SET awaiting=NULL, pending_name=NULL WHERE user_id=?", uid)
 
     if action == "back":
-        await safe_edit(cb, menu_text(u), menu_kb(lang))
+        await safe_edit(cb, menu_text(u), menu_kb(u))
     elif action == "members":
         lines = []
         for m in members():
@@ -763,9 +893,12 @@ async def on_menu(cb: CallbackQuery):
     elif action == "privacy":
         await safe_edit(cb, t(lang, "privacy"), back_kb(lang))
     elif action == "name":
-        run("UPDATE users SET awaiting='rename' WHERE user_id=?", uid)
+        if u["renames"] >= 1:
+            return await cb.answer(t(lang, "name_final"), show_alert=True)
+        run("UPDATE users SET awaiting='rename', pending_name=NULL WHERE user_id=?", uid)
         await safe_edit(cb, name_rules(lang, "rename"), name_prompt_kb(lang, cancel=True))
     elif action == "avatar":
+        run("UPDATE users SET awaiting='avatar', pending_name=NULL WHERE user_id=?", uid)
         await safe_edit(cb, t(lang, "new_avatar"), emoji_kb(uid, lang, cancel=True))
     elif action == "color":
         await safe_edit(cb, t(lang, "new_color"), color_kb(uid, lang, cancel=True))
@@ -817,27 +950,31 @@ async def on_message(message: Message):
     # ── setup steps ──
     if u["stage"] == "lang":
         return await message.answer(WELCOME, reply_markup=lang_kb())
-    if u["stage"] in ("emoji", "color"):
-        kb_fn = emoji_kb if u["stage"] == "emoji" else color_kb
-        return await message.answer(t(lang, "finish_setup"), reply_markup=kb_fn(uid))
+    if u["stage"] == "emoji" or (u["stage"] == "done" and u["awaiting"] == "avatar"
+                                 and not (message.text and message.text.strip() in MENU_LABELS)):
+        return await typed_emoji(message, u)
+    if u["stage"] == "color":
+        return await message.answer(t(lang, "finish_setup"), reply_markup=color_kb(uid))
 
     # ── menu button ──
     if u["stage"] == "done" and message.text and message.text.strip() in MENU_LABELS:
         run("UPDATE users SET awaiting=NULL WHERE user_id=?", uid)
-        return await message.answer(menu_text(u), reply_markup=menu_kb(lang))
+        return await message.answer(menu_text(u), reply_markup=menu_kb(u))
 
     # ── typing a name (first time or renaming) ──
     if choosing_name(u):
         name, error = check_name(message.text, u)
         if error:
             return await message.answer(error, reply_markup=name_prompt_kb(lang, cancel=u["stage"] == "done"))
-        return await apply_name(message, u, name)
+        run("UPDATE users SET pending_name=? WHERE user_id=?", name, uid)
+        text, markup = confirm_view(u, name)
+        return await message.answer(text, reply_markup=markup)
 
     # ── a normal message: pass it on ──
     if not u["active"]:
         run("UPDATE users SET active=1 WHERE user_id=?", uid)
     if message.text and message.text.startswith("/"):
-        return await message.answer(menu_text(u), reply_markup=menu_kb(lang))
+        return await message.answer(menu_text(u), reply_markup=menu_kb(u))
     if message.poll:
         return await message.answer(t(lang, "no_polls"))
 

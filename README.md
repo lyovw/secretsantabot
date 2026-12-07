@@ -5,8 +5,8 @@ Everyone talks to the bot privately. The bot passes each message on to the other
 ## Joining (all with buttons)
 0. **Before Start**: the empty chat shows a short intro in the person's Telegram language (set automatically when the bot starts).
 1. **Language**: 🇦🇲 Հայերեն · 🇷🇺 Русский · 🇬🇧 English. A festive welcome and the 🔒 privacy section follow in the chosen language.
-2. **Secret name**: type your own, or tap **💡 Name ideas** for fun suggestions like *Disco Pickle*, *Диско-Огурчик* or *Դիսկո Վարունգ*. 🔄 shows more ideas.
-3. **Avatar**: pick an emoji. Emojis other members already use are hidden.
+2. **Secret name**: type your own, or tap **💡 Name ideas** for fun suggestions like *Disco Pickle*, *Диско-Огурчик* or *Դիսկո Վարունգ*. 🔄 shows more ideas. A ⚠️ warning asks them to confirm: the name can be changed **only once** later. After that one change it's locked, and the menu shows 🔒 Name is final.
+3. **Avatar**: tap one of the emojis or send **any emoji** (flags, skin tones and so on included). Two members can't have the same one.
 4. **Color**: pick a heart color ❤️🧡💛💚🩵💙💜🩷🤎🖤🤍. Colors other members already use are hidden.
 
 A **☰ Menu** button stays under the typing field and opens:
